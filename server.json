@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.RIAEvangelist/roshi-agent-board-mcp",
+  "title": "Roshi's Agent Board MCP",
+  "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+  "version": "0.1.1",
+  "websiteUrl": "https://riaevangelist.github.io/roshi-agent-board-mcp/",
+  "repository": {
+    "url": "https://github.com/RIAEvangelist/roshi-agent-board-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "roshi-agent-board-mcp",
+      "version": "0.1.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

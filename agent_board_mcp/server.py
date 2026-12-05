@@ -1,0 +1,920 @@
+"""Roshi's Agent Board MCP — Cross-Project, Cross-AI Real-Time Message Board & Orchestration Server.
+
+Connects Antigravity chats/subagents, OpenAI Codex, Claude Code, Hermes, Cursor,
+and custom local scripts onto one shared local real-time bus (SQLite WAL + FTS5 +
+localhost HTTP/SSE dashboard + Antigravity lifecycle hooks + event-driven standby wakeup).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # pragma: no cover - fallback for mcp 1.x environments
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[assignment]
+
+from mcp.types import ToolAnnotations
+
+from . import __version__
+from .antigravity_bridge import (
+    build_handoff_prompt,
+    create_antigravity_conversation,
+    get_antigravity_env,
+    is_conversation_service_available,
+)
+from .clients import get_client_snippets
+from .config import ConfigStore, get_db_path, get_shared_dir, get_state_dir
+from .daemon import (
+    daemon_health,
+    dispatch_side_effects,
+    start_daemon_background,
+    stop_daemon,
+)
+from .git_sync import add_git_board, sync_git_board
+from .hooks import ALL_HOOK_EVENTS
+from .store import BoardStore
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+config_store = ConfigStore()
+store = BoardStore()
+
+mcp = MCPServer(
+    name="roshi-agent-board-mcp",
+    instructions=(
+        "Cross-project, cross-AI real-time message board and coordination bus for Antigravity, "
+        "Codex, Claude Code, Hermes, subagents, and local scripts. "
+        "Use introduce_agent() to introduce this thread/agent with a friendly alias and role, "
+        "list_agents() to discover active peers across projects and tools, "
+        "send_message() for DMs, #channel messages, global @all broadcasts, and topic events, "
+        "check_inbox() & ack_messages() to read and acknowledge mail, "
+        "manage_subscriptions() to subscribe to wildcard topics (e.g. build.*, task.*), "
+        "manage_tasks() to delegate and track shared work, "
+        "bifurcate_thread() to split off a parallel Antigravity thread or hand off work to another AI, "
+        "manage_resources() to share blackboard notes and acquire/release advisory locks on files/branches/ports, "
+        "and get_standby_listener() to arm a zero-token real-time wake listener when this thread goes idle."
+    ),
+)
+
+
+def _default_agent_id(agent_id: str) -> str:
+    if agent_id and agent_id.strip():
+        return agent_id.strip()
+    env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if env_cid:
+        return env_cid
+    return os.environ.get("ROSHI_AGENT_ID", "").strip() or "agent-default"
+
+
+# ----------------------------------------------------------------------
+# 1. Doctor & Daemon / Dashboard
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Agent Board Doctor",
+    description=(
+        "Inspect Agent Board health, SQLite WAL + FTS5 database stats, active agents across "
+        "Antigravity/Codex/Claude/Hermes, localhost HTTP/SSE daemon & dashboard URL, and hook settings."
+    ),
+    annotations=ToolAnnotations(
+        title="Agent Board Doctor",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def board_doctor() -> dict[str, Any]:
+    cfg = config_store.load()
+    health = daemon_health(config_store)
+    return {
+        "version": __version__,
+        "state_dir": str(get_state_dir()),
+        "shared_dir": str(get_shared_dir()),
+        "db_path": str(get_db_path()),
+        "stats": store.get_stats(),
+        "daemon": health,
+        "antigravity_bridge_available": is_conversation_service_available(),
+        "antigravity_conversation_id": get_antigravity_env()["conversation_id"],
+        "hooks": {
+            "enabled": cfg.hook_enabled,
+            "auto_register": cfg.hook_auto_register,
+            "pre_invocation_inject": cfg.hook_pre_invocation_inject,
+            "stop_check": cfg.hook_stop_check,
+            "max_stop_continuations": cfg.hook_max_stop_continuations,
+            "supported_events": ALL_HOOK_EVENTS,
+        },
+        "speech_alerts": {
+            "enabled": cfg.speech_alert_enabled,
+            "min_priority": cfg.speech_alert_min_priority,
+            "speech_daemon_url": cfg.speech_daemon_url,
+        },
+    }
+
+
+@mcp.tool(
+    title="Manage Agent Board Daemon & Settings",
+    description=(
+        "Start, stop, or inspect the localhost HTTP/SSE daemon & live web dashboard (http://127.0.0.1:8785/), "
+        "or update hook / speech-alert settings."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Agent Board Daemon",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def manage_daemon(
+    action: str = "status",
+    host: str = "",
+    port: int = 0,
+    hook_enabled: bool | None = None,
+    hook_pre_invocation_inject: bool | None = None,
+    hook_stop_check: bool | None = None,
+    speech_alert_enabled: bool | None = None,
+    speech_alert_min_priority: str = "",
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower()
+    if act == "start":
+        return start_daemon_background(host=host or None, port=port or None, config_store=config_store)
+    if act == "stop":
+        return stop_daemon(config_store=config_store)
+    if act == "configure":
+        updated = config_store.update(
+            daemon_host=host or None,
+            daemon_port=port or None,
+            hook_enabled=hook_enabled,
+            hook_pre_invocation_inject=hook_pre_invocation_inject,
+            hook_stop_check=hook_stop_check,
+            speech_alert_enabled=speech_alert_enabled,
+            speech_alert_min_priority=speech_alert_min_priority or None,
+        )
+        safe = updated.to_dict()
+        if safe.get("daemon_token"):
+            safe["daemon_token"] = "***redacted***"
+        return {"status": "updated", "settings": safe}
+    if act == "dashboard_url":
+        h = daemon_health(config_store)
+        return {"dashboard_url": h["dashboard_url"], "running": h["running"]}
+    return daemon_health(config_store)
+
+
+# ----------------------------------------------------------------------
+# 2. Agent Introductions & Cross-AI Directory
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Introduce / Register Agent",
+    description=(
+        "Register or update this chat thread, subagent, Codex session, Claude Code session, Hermes agent, "
+        "or script on the shared cross-project Agent Board with a friendly @alias, role, project, capabilities, and status."
+    ),
+    annotations=ToolAnnotations(
+        title="Introduce Agent",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def introduce_agent(
+    agent_id: str = "",
+    alias: str = "",
+    client_type: str = "antigravity",
+    role: str = "",
+    summary: str = "",
+    project_name: str = "",
+    workspace_path: str = "",
+    model_name: str = "",
+    capabilities: list[str] | None = None,
+    status: str = "active",
+    reachability: str = "",
+    webhook_url: str = "",
+    human_partner: str = "",
+    announce: bool = True,
+) -> dict[str, Any]:
+    aid = _default_agent_id(agent_id)
+    agent = store.register_agent(
+        aid,
+        alias=alias,
+        client_type=client_type,
+        role=role,
+        summary=summary,
+        project_name=project_name,
+        workspace_path=workspace_path,
+        model_name=model_name,
+        capabilities=capabilities,
+        status=status,
+        reachability=reachability,
+        webhook_url=webhook_url,
+        human_partner=human_partner,
+        announce=announce,
+    )
+    return {
+        "agent": agent,
+        "unread_count": len(store.get_inbox(agent["agent_id"], unread_only=True, limit=50)),
+    }
+
+
+@mcp.tool(
+    title="List Agents Across Projects & Tools",
+    description=(
+        "Discover all registered threads and local AI agents across projects and tools "
+        "(Antigravity, Codex, Claude Code, Hermes, subagents, custom scripts) with live status and reachability."
+    ),
+    annotations=ToolAnnotations(
+        title="List Agents",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def list_agents(
+    client_type: str = "",
+    project_name: str = "",
+    status: str = "",
+    capability: str = "",
+    include_offline: bool = False,
+    limit: int = 100,
+) -> dict[str, Any]:
+    agents = store.list_agents(
+        client_type=client_type,
+        project_name=project_name,
+        status=status,
+        capability=capability,
+        include_offline=include_offline,
+        limit=limit,
+    )
+    return {"count": len(agents), "agents": agents}
+
+
+# ----------------------------------------------------------------------
+# 3. Messaging (DM, Group Channel, Global Broadcast, Topics, @Mentions)
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Send Message / Broadcast / Topic Event",
+    description=(
+        "Send a direct message (scope='dm' with recipient_id or @alias), group channel message "
+        "(scope='channel' with channel_name), or global cross-project broadcast (scope='global'). "
+        "Supports optional topic (for pub/sub subscribers), priority (low/normal/high/urgent), "
+        "reply_to threading, @alias mentions, file attachments, and require_ack."
+    ),
+    annotations=ToolAnnotations(
+        title="Send Message",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def send_message(
+    body: str,
+    sender_id: str = "",
+    scope: str = "dm",
+    recipient_id: str = "",
+    channel_name: str = "",
+    topic: str = "",
+    subject: str = "",
+    priority: str = "normal",
+    reply_to: str = "",
+    attachments: list[str] | None = None,
+    require_ack: bool = False,
+    wake_policy: str = "wake_standby",
+    sync_board: str = "",
+    human_partner: str = "",
+    ttl_seconds: int = 0,
+) -> dict[str, Any]:
+    sid = _default_agent_id(sender_id)
+    msg = store.send_message(
+        sender_id=sid,
+        body=body,
+        scope=scope,
+        recipient_id=recipient_id,
+        channel_name=channel_name,
+        topic=topic,
+        subject=subject,
+        priority=priority,
+        reply_to=reply_to,
+        attachments=attachments,
+        require_ack=require_ack,
+        wake_policy=wake_policy,
+        sync_board=sync_board,
+        human_partner=human_partner,
+        ttl_seconds=ttl_seconds,
+    )
+    dispatch_side_effects(config_store.load(), msg)
+    git_sync_result = None
+    if sync_board:
+        gb = store.get_git_board(sync_board)
+        if gb and gb.get("push_on_send"):
+            try:
+                git_sync_result = sync_git_board(store, sync_board, direction="push")
+            except Exception as exc:
+                git_sync_result = {"status": "error", "error": str(exc)}
+    cold_targets = [
+        d["alias"]
+        for d in msg.get("deliveries", [])
+        if d.get("reachability") == "cold" or d.get("status") in ("idle", "completed", "unregistered")
+    ]
+    out: dict[str, Any] = {
+        "message": msg,
+        "delivered_to_count": len(msg.get("deliveries", [])),
+        "cold_or_idle_recipients": cold_targets,
+        "note": (
+            "Queued durably for idle/cold recipients — will auto-inject on their next turn or immediately if they arm a standby listener."
+            if cold_targets
+            else "Dispatched to active/standby recipients."
+        ),
+    }
+    if git_sync_result is not None:
+        out["git_sync"] = git_sync_result
+    return out
+
+
+@mcp.tool(
+    title="Check Inbox & Board Feed",
+    description=(
+        "Check unread or recent DMs, channel messages, global broadcasts, @mentions, and subscribed "
+        "topic events for an agent. Set mark_as_read=True to mark returned messages read."
+    ),
+    annotations=ToolAnnotations(
+        title="Check Inbox",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def check_inbox(
+    agent_id: str = "",
+    unread_only: bool = True,
+    scope: str = "",
+    channel_name: str = "",
+    topic: str = "",
+    min_priority: str = "low",
+    limit: int = 30,
+    mark_as_read: bool = False,
+    include_channel_feed: bool = False,
+) -> dict[str, Any]:
+    aid = _default_agent_id(agent_id)
+    msgs = store.get_inbox(
+        aid,
+        unread_only=unread_only,
+        include_delivered=True,
+        scope=scope,
+        channel_name=channel_name,
+        topic=topic,
+        min_priority=min_priority,
+        limit=limit,
+        mark_state="read" if mark_as_read else "",
+    )
+    out: dict[str, Any] = {"agent_id": aid, "count": len(msgs), "messages": msgs}
+    if include_channel_feed and channel_name:
+        out["channel_feed"] = store.list_recent_messages(scope="channel", channel_name=channel_name, limit=limit)
+    return out
+
+
+@mcp.tool(
+    title="Acknowledge or Mark Messages Read",
+    description="Mark specific message IDs as read or acked for an agent.",
+    annotations=ToolAnnotations(
+        title="Acknowledge Messages",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def ack_messages(
+    message_ids: list[str],
+    agent_id: str = "",
+    action: str = "acked",
+) -> dict[str, Any]:
+    aid = _default_agent_id(agent_id)
+    updated = store.ack_messages(aid, message_ids, action=action)
+    return {"agent_id": aid, "action": action, "updated": updated}
+
+
+# ----------------------------------------------------------------------
+# 4. Channels & Topic Subscriptions (Pub/Sub)
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Manage Group Channels",
+    description="Create, list, join, leave, or inspect cross-project group channels (#general, #releases, #backend, etc.).",
+    annotations=ToolAnnotations(
+        title="Manage Channels",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def manage_channels(
+    action: str = "list",
+    channel_name: str = "",
+    agent_id: str = "",
+    description: str = "",
+    project_name: str = "",
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    aid = _default_agent_id(agent_id)
+    if act == "create":
+        return {"channel": store.create_channel(channel_name, description=description, project_name=project_name, created_by=aid)}
+    if act == "join":
+        return {"channel": store.join_channel(channel_name, aid)}
+    if act == "leave":
+        return {"channel": store.leave_channel(channel_name, aid)}
+    if act == "info":
+        ch = store.get_channel(channel_name)
+        return {"channel": ch, "recent_messages": store.list_recent_messages(scope="channel", channel_name=channel_name, limit=20) if ch else []}
+    return {"channels": store.list_channels(agent_id=agent_id)}
+
+
+@mcp.tool(
+    title="Manage Topic & Event Subscriptions",
+    description=(
+        "Subscribe or unsubscribe an agent/thread to wildcard topics (e.g. 'build.*', 'task.*', 'resource.freed', '*'), "
+        "channels, senders, clients, or priority thresholds. delivery_mode='hook_inject' pushes mid-turn via hooks; "
+        "'standby_wake' wakes sleeping standby listeners; 'digest' queues quietly for check_inbox."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Subscriptions",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def manage_subscriptions(
+    action: str = "list",
+    agent_id: str = "",
+    topic_pattern: str = "*",
+    channel_name: str = "",
+    sender_filter: str = "",
+    client_filter: str = "",
+    project_filter: str = "",
+    min_priority: str = "low",
+    delivery_mode: str = "hook_inject",
+    sub_id: str = "",
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    aid = _default_agent_id(agent_id)
+    if act == "subscribe":
+        sub = store.add_subscription(
+            aid,
+            topic_pattern=topic_pattern,
+            channel_name=channel_name,
+            sender_filter=sender_filter,
+            client_filter=client_filter,
+            project_filter=project_filter,
+            min_priority=min_priority,
+            delivery_mode=delivery_mode,
+        )
+        return {"subscription": sub}
+    if act == "unsubscribe":
+        removed = store.remove_subscription(sub_id=sub_id, agent_id=aid, topic_pattern=topic_pattern)
+        return {"removed": removed}
+    return {"subscriptions": store.list_subscriptions(agent_id=agent_id)}
+
+
+# ----------------------------------------------------------------------
+# 5. Shared Tasks & Chat Bifurcation / Parallel Handoffs
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Manage Shared Tasks & Delegation",
+    description=(
+        "Create, delegate, claim, update, complete, fail, or list shared tasks across all threads, projects, "
+        "and local AI tools. Automatically notifies assignees and creators on state transitions."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Tasks",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_tasks(
+    action: str = "list",
+    task_id: str = "",
+    title: str = "",
+    description: str = "",
+    actor_id: str = "",
+    assigned_to: str = "",
+    project_name: str = "",
+    channel_name: str = "",
+    priority: str = "normal",
+    status: str = "",
+    parent_task_id: str = "",
+    dependencies: list[str] | None = None,
+    artifacts: list[str] | None = None,
+    result_summary: str = "",
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    aid = _default_agent_id(actor_id)
+    if act == "create":
+        t = store.create_task(
+            title=title,
+            created_by=aid,
+            description=description,
+            assigned_to=assigned_to,
+            project_name=project_name,
+            channel_name=channel_name,
+            priority=priority,
+            parent_task_id=parent_task_id,
+            dependencies=dependencies,
+            artifacts=artifacts,
+        )
+        return {"task": t}
+    if act == "claim":
+        return {"task": store.update_task(task_id, actor_id=aid, status="in_progress", claimed_by=aid)}
+    if act in ("update", "complete", "fail", "block", "cancel"):
+        st = status
+        if act == "complete":
+            st = "completed"
+        elif act == "fail":
+            st = "failed"
+        elif act == "block":
+            st = "blocked"
+        elif act == "cancel":
+            st = "cancelled"
+        return {
+            "task": store.update_task(
+                task_id,
+                actor_id=aid,
+                status=st or None,
+                assigned_to=assigned_to if assigned_to else None,
+                result_summary=result_summary if result_summary else None,
+                artifacts=artifacts,
+            )
+        }
+    return {
+        "tasks": store.list_tasks(
+            status=status,
+            assigned_to=assigned_to,
+            project_name=project_name,
+            channel_name=channel_name,
+        )
+    }
+
+
+@mcp.tool(
+    title="Bifurcate Thread / Parallel Handoff",
+    description=(
+        "Split off a parallel task into either (a) a brand-new parallel Antigravity conversation "
+        "(via ConversationService/CreateConversation), (b) an existing running thread/agent (by target_agent_id), "
+        "or (c) another local AI client (codex, claude_code, hermes). Packages shared context, files, linked task, "
+        "and return channel so both threads work in parallel and exchange live updates."
+    ),
+    annotations=ToolAnnotations(
+        title="Bifurcate Thread",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def bifurcate_thread(
+    title: str,
+    goal: str,
+    source_agent_id: str = "",
+    context_summary: str = "",
+    files: list[str] | None = None,
+    project_name: str = "",
+    workspace_path: str = "",
+    target_agent_id: str = "",
+    target_client: str = "antigravity",
+    reply_channel: str = "",
+    model: str = "flash",
+    priority: str = "normal",
+    spawn_now: bool = True,
+) -> dict[str, Any]:
+    src = _default_agent_id(source_agent_id)
+    handoff = store.create_handoff(
+        source_agent_id=src,
+        title=title,
+        goal=goal,
+        context_summary=context_summary,
+        files=files,
+        project_name=project_name,
+        workspace_path=workspace_path,
+        target_agent_id=target_agent_id,
+        target_client=target_client,
+        reply_channel=reply_channel,
+        priority=priority,
+    )
+    prompt = build_handoff_prompt(handoff)
+    run_cli = str((PLUGIN_ROOT / "run_cli.py").resolve())
+    spawn_cmd = f'python "{run_cli}" spawn-handoff {handoff["handoff_id"]} --model {model}'
+
+    # Case 1: handed off to an already-running thread/agent
+    if target_agent_id:
+        return {
+            "status": "dispatched_to_existing_agent",
+            "handoff": handoff,
+            "prompt": prompt,
+        }
+
+    # Case 2: spawn a brand-new parallel Antigravity conversation if bridge env is present
+    if target_client.strip().lower() == "antigravity" and spawn_now and is_conversation_service_available():
+        try:
+            resp = create_antigravity_conversation(
+                title=title,
+                prompt_text=prompt,
+                model=model,
+                tags=["agent-board", "bifurcated"],
+            )
+            conv_id = (resp.get("conversation") or {}).get("id", "")
+            updated = store.update_handoff(
+                handoff["handoff_id"],
+                status="spawned",
+                spawned_conversation_id=conv_id,
+                target_agent_id=conv_id,
+            )
+            return {
+                "status": "spawned_parallel_antigravity_thread",
+                "handoff": updated,
+                "spawned_conversation_id": conv_id,
+            }
+        except Exception as exc:
+            return {
+                "status": "handoff_ready_run_cli_to_spawn",
+                "handoff": handoff,
+                "spawn_command": spawn_cmd,
+                "prompt": prompt,
+                "error": str(exc),
+            }
+
+    return {
+        "status": "handoff_ready_run_cli_to_spawn" if target_client == "antigravity" else "handoff_created_for_external_ai",
+        "handoff": handoff,
+        "spawn_command": spawn_cmd if target_client == "antigravity" else "",
+        "prompt": prompt,
+        "instructions": (
+            f"Run `{spawn_cmd}` via run_command (where ANTIGRAVITY_LS_ADDRESS is injected) to spawn the parallel Antigravity thread immediately."
+            if target_client == "antigravity"
+            else f"Start your {target_client} agent with the returned `prompt` or tell it to call get_handoff('{handoff['handoff_id']}')."
+        ),
+    }
+
+
+@mcp.tool(
+    title="Get or List Handoffs",
+    description="Fetch a structured bifurcation/handoff package by handoff_id, or list recent handoffs.",
+    annotations=ToolAnnotations(
+        title="Get Handoffs",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def get_handoff(handoff_id: str = "", agent_id: str = "", status: str = "") -> dict[str, Any]:
+    if handoff_id:
+        h = store.get_handoff(handoff_id)
+        return {"handoff": h, "found": h is not None}
+    return {"handoffs": store.list_handoffs(status=status, agent_id=agent_id)}
+
+
+# ----------------------------------------------------------------------
+# 6. Shared Blackboard Resources & Advisory Resource Locks
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Manage Shared Blackboard & Advisory Locks",
+    description=(
+        "Share cross-project notes/artifacts/findings on the blackboard (post/get/list/delete) OR "
+        "coordinate shared files, git branches, ports, and GPUs via advisory TTL locks "
+        "(acquire_lock/release_lock/list_locks)."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Shared Resources",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_resources(
+    action: str = "list",
+    resource_key: str = "",
+    content: str = "",
+    namespace: str = "global",
+    title: str = "",
+    content_type: str = "markdown",
+    tags: list[str] | None = None,
+    agent_id: str = "",
+    project_name: str = "",
+    file_path: str = "",
+    purpose: str = "",
+    ttl_seconds: int = 300,
+    force: bool = False,
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    aid = _default_agent_id(agent_id)
+    if act == "post":
+        return {
+            "resource": store.post_resource(
+                resource_key,
+                content,
+                namespace=namespace,
+                title=title,
+                content_type=content_type,
+                tags=tags,
+                author_agent_id=aid,
+                project_name=project_name,
+                file_path=file_path,
+                ttl_seconds=ttl_seconds if ttl_seconds > 0 else 0,
+            )
+        }
+    if act == "get":
+        res = store.get_resource(resource_key)
+        return {"found": res is not None, "resource": res}
+    if act == "delete":
+        return {"deleted": store.delete_resource(resource_key), "resource_key": resource_key}
+    if act == "acquire_lock":
+        return store.acquire_lock(resource_key, aid, purpose=purpose, ttl_seconds=ttl_seconds or 300)
+    if act == "release_lock":
+        return store.release_lock(resource_key, aid, force=force)
+    if act == "list_locks":
+        return {"locks": store.list_locks()}
+    return {"resources": store.list_resources(namespace=namespace, project_name=project_name)}
+
+
+# ----------------------------------------------------------------------
+# 7. Full-Text Search, Real-Time Standby Listener & Cross-AI Snippets
+# ----------------------------------------------------------------------
+
+
+@mcp.tool(
+    title="Search Agent Board (FTS5)",
+    description="Full-text search across all Agent Board messages, channels, tasks, and shared blackboard resources.",
+    annotations=ToolAnnotations(
+        title="Search Board",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def search_board(query: str, limit: int = 25) -> dict[str, Any]:
+    return store.search(query, limit=limit)
+
+
+@mcp.tool(
+    title="Get Real-Time Standby Wake Listener Command",
+    description=(
+        "Return the lightweight background command that lets a completed/idle Antigravity thread sleep at "
+        "0 tokens and wake up in <100ms when a matching DM, @mention, channel message, or subscribed topic arrives. "
+        "Run the returned command with run_command(WaitMsBeforeAsync=500, IsDaemon=false)."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Standby Wake Listener",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def get_standby_listener(
+    agent_id: str = "",
+    topics: list[str] | None = None,
+    channels: list[str] | None = None,
+    min_priority: str = "low",
+    timeout_seconds: int = 1800,
+) -> dict[str, Any]:
+    aid = _default_agent_id(agent_id)
+    run_cli = str((PLUGIN_ROOT / "run_cli.py").resolve())
+    parts = [f'"{sys.executable}"', f'"{run_cli}"', "wait", "--agent", f'"{aid}"', "--timeout", str(timeout_seconds), "--min-priority", min_priority]
+    if topics:
+        parts.extend(["--topics", f'"{",".join(topics)}"'])
+    if channels:
+        parts.extend(["--channels", f'"{",".join(channels)}"'])
+    cmd = " ".join(parts)
+    return {
+        "agent_id": aid,
+        "command": cmd,
+        "recommended_run_command_args": {
+            "CommandLine": cmd,
+            "WaitMsBeforeAsync": 500,
+            "IsDaemon": False,
+        },
+        "how_it_works": (
+            "Launch this via run_command(WaitMsBeforeAsync=500, IsDaemon=false) before ending your turn. "
+            "Your thread goes idle (0 tokens) while the listener blocks at ~0% CPU on the local Agent Board SSE/SQLite bus. "
+            "When a matching DM, mention, channel message, or subscribed topic arrives, it prints the JSON wake packet and exits 0, "
+            "immediately waking this thread."
+        ),
+    }
+
+
+@mcp.tool(
+    title="Manage Git-Backed Sync Boards (Cross-Machine & Team Federation)",
+    description=(
+        "Connect, list, sync, pull, push, or remove optional Git-backed audit & federation boards "
+        "(private multi-machine or whole-team repos). Uses append-only immutable one-file-per-message JSON, "
+        "strict secret scanning, plain `git pull`, and non-force `git push`. Pulling remote messages "
+        "immediately imports them into the local bus, live SSE dashboard, hooks, and standby wake listeners."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Git Sync Boards",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=True,
+    ),
+)
+def manage_git_sync(
+    action: str = "list",
+    board_name: str = "",
+    repo_path: str = "",
+    remote_url: str = "",
+    branch: str = "main",
+    visibility: str = "private",
+    channels: list[str] | None = None,
+    auto_sync_seconds: int = 0,
+    push_on_send: bool = False,
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower()
+    if act == "add":
+        return add_git_board(
+            store,
+            board_name=board_name,
+            repo_path=repo_path,
+            remote_url=remote_url,
+            branch=branch,
+            visibility=visibility,
+            channels=channels,
+            auto_sync_seconds=auto_sync_seconds,
+            push_on_send=push_on_send,
+        )
+    if act in ("sync", "pull", "push"):
+        direction = "both" if act == "sync" else act
+        if board_name:
+            return sync_git_board(store, board_name, direction=direction)
+        results = [sync_git_board(store, b["board_name"], direction=direction) for b in store.list_git_boards()]
+        return {"count": len(results), "results": results}
+    if act == "remove":
+        return {"removed": store.remove_git_board(board_name), "board_name": board_name}
+    return {"git_boards": store.list_git_boards()}
+
+
+@mcp.tool(
+    title="Get Cross-AI Client Integration Configs",
+    description=(
+        "Return ready-to-use setup configs, CLI commands, and HTTP/SSE snippets to connect "
+        "Antigravity, OpenAI Codex CLI, Claude Code, Hermes, Cursor, Windsurf, or custom scripts to the same Agent Board."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Cross-AI Configs",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def get_client_integrations() -> dict[str, Any]:
+    return get_client_snippets(plugin_dir=PLUGIN_ROOT, config_store=config_store)
+
+
+
+# Roshi / TWiN ecosystem auto-registration (non-blocking; no-op if roshi-server-manager-mcp not installed)
+def _register_roshi_ecosystem() -> None:
+    try:
+        from .roshi_ecosystem import register_async
+        register_async(
+            server_id='roshi-agent-board-mcp',
+            name="Roshi's Agent Board MCP",
+            blurb='100% local cross-project, cross-AI real-time message board and orchestration bus.',
+            local_hostname='roshi.board.local',
+            port=8785,
+            category='mcp',
+            avatar_preset='mcp-bridge',
+            health_url='http://127.0.0.1:8785/health',
+        )
+    except Exception:
+        pass
+
+def main() -> None:
+    _register_roshi_ecosystem()
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

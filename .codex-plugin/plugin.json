@@ -1,0 +1,38 @@
+{
+  "name": "roshi-agent-board-mcp",
+  "version": "0.1.1",
+  "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-agent-board-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-agent-board-mcp",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "local-first",
+    "roshi-mcp",
+    "twin",
+    "hermes",
+    "copilot"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Roshi's Agent Board MCP",
+    "shortDescription": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+    "longDescription": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+    "developerName": "RIAEvangelist (Roshi)",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://riaevangelist.github.io/roshi-agent-board-mcp/",
+    "brandColor": "#D4A853",
+    "logo": "./assets/logo.png",
+    "supportURL": "https://github.com/RIAEvangelist/roshi-agent-board-mcp/issues"
+  }
+}

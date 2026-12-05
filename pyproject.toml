@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roshi-agent-board-mcp"
+version = "0.1.1"
+description = "Roshi's Agent Board MCP — 100% local cross-project, cross-AI real-time message board, pub/sub topic bus, task delegation, chat bifurcation, and shared blackboard for Antigravity, Codex, Claude Code, Hermes, and custom agents."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "RIAEvangelist (Roshi)" },
+]
+keywords = [
+    "agent-board",
+    "multi-agent",
+    "inter-agent-communication",
+    "message-bus",
+    "pub-sub",
+    "mcp",
+    "mcp-server",
+    "antigravity",
+    "codex",
+    "claude-code",
+    "hermes",
+]
+dependencies = [
+    "mcp>=2.0.0",
+]
+
+[project.urls]
+Homepage = "https://riaevangelist.github.io/roshi-agent-board-mcp/"
+Repository = "https://github.com/RIAEvangelist/roshi-agent-board-mcp"
+Issues = "https://github.com/RIAEvangelist/roshi-agent-board-mcp/issues"
+
+[project.scripts]
+roshi-agent-board-mcp = "agent_board_mcp.server:main"
+roshi-agent-board = "agent_board_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_board_mcp*"]

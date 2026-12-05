@@ -1,0 +1,2333 @@
+"""SQLite WAL + FTS5 storage engine for Roshi's Agent Board MCP.
+
+100% Python stdlib, safe for high-concurrency multi-process access across
+Antigravity threads, subagents, Codex, Claude Code, Hermes, hooks, waiters,
+and the localhost HTTP/SSE daemon.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import re
+import socket
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .config import get_db_path
+
+PRIORITIES = {"low": 1, "normal": 2, "high": 3, "urgent": 4}
+VALID_SCOPES = {"dm", "channel", "global"}
+VALID_STATUSES = {"active", "standby", "busy", "idle", "completed", "offline"}
+VALID_REACHABILITY = {"hook_active", "standby_listener", "http_webhook", "poll_only", "cold"}
+VALID_DELIVERY_MODES = {"hook_inject", "standby_wake", "digest"}
+VALID_TASK_STATUSES = {"open", "claimed", "in_progress", "blocked", "completed", "failed", "cancelled"}
+VALID_WAKE_POLICIES = {"queue", "wake_standby", "spawn_relay", "notify_user"}
+
+MENTION_RE = re.compile(r"(?<![\w.-])@([A-Za-z0-9][A-Za-z0-9._-]{1,47})")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def utc_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def normalize_channel(name: str) -> str:
+    cleaned = name.strip().lstrip("#").lower()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", cleaned).strip("-")
+    return cleaned or "general"
+
+
+def normalize_alias(alias: str) -> str:
+    cleaned = alias.strip().lstrip("@").lower()
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", cleaned).strip("-")
+    return cleaned[:48]
+
+
+def normalize_priority(priority: str | None) -> str:
+    p = (priority or "normal").strip().lower()
+    return p if p in PRIORITIES else "normal"
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value if value is not None else {}, ensure_ascii=False)
+
+
+def _json_loads(raw: str | None, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _safe_fts_query(query: str) -> str:
+    tokens = re.findall(r"[A-Za-z0-9_.-]+", query)
+    if not tokens:
+        return ""
+    return " ".join(f'"{t}"' for t in tokens[:16])
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 10000;
+
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id TEXT PRIMARY KEY,
+    alias TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    client_type TEXT NOT NULL DEFAULT 'antigravity',
+    role TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL DEFAULT '',
+    model_name TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'active',
+    reachability TEXT NOT NULL DEFAULT 'poll_only',
+    webhook_url TEXT NOT NULL DEFAULT '',
+    transcript_path TEXT NOT NULL DEFAULT '',
+    human_partner TEXT NOT NULL DEFAULT '',
+    machine_id TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    stop_continuations INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agents_status ON agents(status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_agents_project ON agents(project_name);
+CREATE INDEX IF NOT EXISTS idx_agents_client ON agents(client_type);
+
+CREATE TABLE IF NOT EXISTS channels (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'system',
+    is_private INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channel_members (
+    channel_name TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    joined_at TEXT NOT NULL,
+    PRIMARY KEY (channel_name, agent_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_channel_members_agent ON channel_members(agent_id);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    sub_id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    topic_pattern TEXT NOT NULL DEFAULT '*',
+    channel_name TEXT NOT NULL DEFAULT '',
+    sender_filter TEXT NOT NULL DEFAULT '',
+    client_filter TEXT NOT NULL DEFAULT '',
+    project_filter TEXT NOT NULL DEFAULT '',
+    min_priority TEXT NOT NULL DEFAULT 'low',
+    delivery_mode TEXT NOT NULL DEFAULT 'hook_inject',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subs_agent ON subscriptions(agent_id, enabled);
+
+CREATE TABLE IF NOT EXISTS messages (
+    message_id TEXT PRIMARY KEY,
+    sender_id TEXT NOT NULL,
+    sender_alias TEXT NOT NULL DEFAULT '',
+    sender_client TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL,
+    recipient_id TEXT NOT NULL DEFAULT '',
+    channel_name TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    priority TEXT NOT NULL DEFAULT 'normal',
+    reply_to TEXT NOT NULL DEFAULT '',
+    thread_root_id TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    require_ack INTEGER NOT NULL DEFAULT 0,
+    wake_policy TEXT NOT NULL DEFAULT 'wake_standby',
+    sync_board TEXT NOT NULL DEFAULT '',
+    origin_machine TEXT NOT NULL DEFAULT '',
+    human_partner TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_scope_channel ON messages(scope, channel_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_topic ON messages(topic, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_root_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS message_deliveries (
+    message_id TEXT NOT NULL,
+    recipient_id TEXT NOT NULL,
+    match_reason TEXT NOT NULL DEFAULT 'dm',
+    delivery_mode TEXT NOT NULL DEFAULT 'hook_inject',
+    state TEXT NOT NULL DEFAULT 'pending',
+    delivered_at TEXT NOT NULL DEFAULT '',
+    read_at TEXT NOT NULL DEFAULT '',
+    acked_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (message_id, recipient_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_state
+    ON message_deliveries(recipient_id, state, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL,
+    assigned_to TEXT NOT NULL DEFAULT '',
+    claimed_by TEXT NOT NULL DEFAULT '',
+    project_name TEXT NOT NULL DEFAULT '',
+    channel_name TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'open',
+    parent_task_id TEXT NOT NULL DEFAULT '',
+    dependencies_json TEXT NOT NULL DEFAULT '[]',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    result_summary TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to, status);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    handoff_id TEXT PRIMARY KEY,
+    source_agent_id TEXT NOT NULL,
+    target_agent_id TEXT NOT NULL DEFAULT '',
+    target_client TEXT NOT NULL DEFAULT 'antigravity',
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    context_summary TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '[]',
+    project_name TEXT NOT NULL DEFAULT '',
+    workspace_path TEXT NOT NULL DEFAULT '',
+    reply_channel TEXT NOT NULL DEFAULT '',
+    reply_to_agent_id TEXT NOT NULL DEFAULT '',
+    task_id TEXT NOT NULL DEFAULT '',
+    spawned_conversation_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS resources (
+    resource_key TEXT PRIMARY KEY,
+    namespace TEXT NOT NULL DEFAULT 'global',
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    content_type TEXT NOT NULL DEFAULT 'markdown',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    author_agent_id TEXT NOT NULL DEFAULT 'system',
+    project_name TEXT NOT NULL DEFAULT '',
+    file_path TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_resources_ns ON resources(namespace, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS locks (
+    resource_key TEXT PRIMARY KEY,
+    owner_agent_id TEXT NOT NULL,
+    purpose TEXT NOT NULL DEFAULT '',
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_locks_expires ON locks(expires_at);
+
+CREATE TABLE IF NOT EXISTS git_boards (
+    board_name TEXT PRIMARY KEY,
+    repo_path TEXT NOT NULL,
+    remote_url TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT 'main',
+    visibility TEXT NOT NULL DEFAULT 'private',
+    channels_json TEXT NOT NULL DEFAULT '[]',
+    auto_sync_seconds INTEGER NOT NULL DEFAULT 0,
+    push_on_send INTEGER NOT NULL DEFAULT 0,
+    last_sync_at TEXT NOT NULL DEFAULT '',
+    last_commit TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    target_agent_id TEXT NOT NULL DEFAULT '',
+    channel_name TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_seq ON events(seq);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    sender_alias,
+    channel_name,
+    topic,
+    subject,
+    body
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
+    resource_key UNINDEXED,
+    namespace,
+    title,
+    content,
+    tags
+);
+"""
+
+
+class BoardStore:
+    """Persistent cross-project, cross-AI message board and orchestration store."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else get_db_path()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _ensure_columns(self, conn: sqlite3.Connection) -> None:
+        migrations = [
+            ("agents", "human_partner", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "machine_id", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "sync_board", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "origin_machine", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "human_partner", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for table, col, ddl in migrations:
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+            self._ensure_columns(conn)
+            now = utc_now()
+            for ch_name, desc in (
+                ("general", "Cross-project general coordination room for all local AIs & threads."),
+                ("announcements", "Important cross-project broadcasts, releases, and shared alerts."),
+            ):
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channels (name, description, project_name, created_by, is_private, created_at)
+                    VALUES (?, ?, '', 'system', 0, ?)
+                    """,
+                    (ch_name, desc, now),
+                )
+
+    def _emit_event(
+        self,
+        conn: sqlite3.Connection,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        target_agent_id: str = "",
+        channel_name: str = "",
+        topic: str = "",
+        priority: str = "normal",
+    ) -> int:
+        cur = conn.execute(
+            """
+            INSERT INTO events (event_type, target_agent_id, channel_name, topic, priority, payload_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_type,
+                target_agent_id,
+                channel_name,
+                topic,
+                normalize_priority(priority),
+                _json_dumps(payload),
+                utc_now(),
+            ),
+        )
+        return int(cur.lastrowid or 0)
+
+    # ------------------------------------------------------------------
+    # Agents / Directory / Introductions
+    # ------------------------------------------------------------------
+
+    def _row_to_agent(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "agent_id": row["agent_id"],
+            "alias": row["alias"],
+            "display_name": row["display_name"],
+            "client_type": row["client_type"],
+            "role": row["role"],
+            "summary": row["summary"],
+            "project_name": row["project_name"],
+            "workspace_path": row["workspace_path"],
+            "model_name": row["model_name"],
+            "capabilities": _json_loads(row["capabilities_json"], []),
+            "status": row["status"],
+            "reachability": row["reachability"],
+            "webhook_url": row["webhook_url"],
+            "transcript_path": row["transcript_path"],
+            "human_partner": row["human_partner"],
+            "machine_id": row["machine_id"],
+            "metadata": _json_loads(row["metadata_json"], {}),
+            "stop_continuations": row["stop_continuations"],
+            "created_at": row["created_at"],
+            "last_seen_at": row["last_seen_at"],
+        }
+
+    def _pick_unique_alias(
+        self,
+        conn: sqlite3.Connection,
+        preferred: str,
+        agent_id: str,
+        client_type: str,
+        project_name: str,
+    ) -> str:
+        base = normalize_alias(preferred) if preferred else ""
+        if not base:
+            proj = normalize_alias(project_name) if project_name else ""
+            short = re.sub(r"[^a-z0-9]", "", agent_id.lower())[:6] or uuid.uuid4().hex[:6]
+            prefix = normalize_alias(client_type) or "agent"
+            base = f"{prefix}-{proj}-{short}" if proj else f"{prefix}-{short}"
+            base = base[:44]
+
+        candidate = base
+        suffix = 2
+        while True:
+            row = conn.execute(
+                "SELECT agent_id FROM agents WHERE alias = ?",
+                (candidate,),
+            ).fetchone()
+            if row is None or row["agent_id"] == agent_id:
+                return candidate
+            candidate = f"{base[:40]}-{suffix}"
+            suffix += 1
+
+    def resolve_agent_id(self, identifier: str) -> str | None:
+        if not identifier:
+            return None
+        ident = identifier.strip()
+        alias_norm = normalize_alias(ident)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT agent_id FROM agents WHERE agent_id = ? OR alias = ?",
+                (ident, alias_norm),
+            ).fetchone()
+            return row["agent_id"] if row else None
+
+    def get_agent(self, identifier: str) -> dict[str, Any] | None:
+        if not identifier:
+            return None
+        ident = identifier.strip()
+        alias_norm = normalize_alias(ident)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agents WHERE agent_id = ? OR alias = ?",
+                (ident, alias_norm),
+            ).fetchone()
+            return self._row_to_agent(row) if row else None
+
+    def register_agent(
+        self,
+        agent_id: str,
+        *,
+        alias: str = "",
+        display_name: str = "",
+        client_type: str = "antigravity",
+        role: str = "",
+        summary: str = "",
+        project_name: str = "",
+        workspace_path: str = "",
+        model_name: str = "",
+        capabilities: list[str] | None = None,
+        status: str = "active",
+        reachability: str = "",
+        webhook_url: str = "",
+        transcript_path: str = "",
+        human_partner: str = "",
+        machine_id: str = "",
+        metadata: dict[str, Any] | None = None,
+        auto_join_general: bool = True,
+        announce: bool = False,
+    ) -> dict[str, Any]:
+        aid = (agent_id or "").strip() or f"agent-{uuid.uuid4().hex[:10]}"
+        ctype = (client_type or "antigravity").strip().lower()
+        st = status.strip().lower() if status and status.strip().lower() in VALID_STATUSES else "active"
+        mach = (machine_id or "").strip() or socket.gethostname()
+        hp = (human_partner or "").strip()
+        now = utc_now()
+
+        if not project_name and workspace_path:
+            project_name = Path(workspace_path).name
+
+        with self._connect() as conn:
+            existing = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+            if existing:
+                new_alias = (
+                    self._pick_unique_alias(conn, alias, aid, ctype, project_name or existing["project_name"])
+                    if alias
+                    else existing["alias"]
+                )
+                merged_caps = capabilities if capabilities is not None else _json_loads(existing["capabilities_json"], [])
+                merged_meta = _json_loads(existing["metadata_json"], {})
+                if metadata:
+                    merged_meta.update(metadata)
+                new_reach = (
+                    reachability
+                    if reachability in VALID_REACHABILITY
+                    else existing["reachability"]
+                )
+                conn.execute(
+                    """
+                    UPDATE agents
+                    SET alias = ?,
+                        display_name = ?,
+                        client_type = ?,
+                        role = ?,
+                        summary = ?,
+                        project_name = ?,
+                        workspace_path = ?,
+                        model_name = ?,
+                        capabilities_json = ?,
+                        status = ?,
+                        reachability = ?,
+                        webhook_url = ?,
+                        transcript_path = ?,
+                        human_partner = ?,
+                        machine_id = ?,
+                        metadata_json = ?,
+                        last_seen_at = ?
+                    WHERE agent_id = ?
+                    """,
+                    (
+                        new_alias,
+                        display_name or existing["display_name"] or new_alias,
+                        ctype or existing["client_type"],
+                        role if role else existing["role"],
+                        summary if summary else existing["summary"],
+                        project_name if project_name else existing["project_name"],
+                        workspace_path if workspace_path else existing["workspace_path"],
+                        model_name if model_name else existing["model_name"],
+                        _json_dumps(merged_caps),
+                        st,
+                        new_reach,
+                        webhook_url if webhook_url else existing["webhook_url"],
+                        transcript_path if transcript_path else existing["transcript_path"],
+                        hp if hp else existing["human_partner"],
+                        mach if machine_id else (existing["machine_id"] or mach),
+                        _json_dumps(merged_meta),
+                        now,
+                        aid,
+                    ),
+                )
+                is_new = False
+            else:
+                new_alias = self._pick_unique_alias(conn, alias, aid, ctype, project_name)
+                if reachability in VALID_REACHABILITY:
+                    new_reach = reachability
+                elif webhook_url:
+                    new_reach = "http_webhook"
+                elif ctype == "antigravity":
+                    new_reach = "hook_active"
+                else:
+                    new_reach = "poll_only"
+                conn.execute(
+                    """
+                    INSERT INTO agents (
+                        agent_id, alias, display_name, client_type, role, summary,
+                        project_name, workspace_path, model_name, capabilities_json,
+                        status, reachability, webhook_url, transcript_path,
+                        human_partner, machine_id, metadata_json,
+                        stop_continuations, created_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        aid,
+                        new_alias,
+                        display_name or new_alias,
+                        ctype,
+                        role,
+                        summary,
+                        project_name,
+                        workspace_path,
+                        model_name,
+                        _json_dumps(capabilities or []),
+                        st,
+                        new_reach,
+                        webhook_url,
+                        transcript_path,
+                        hp,
+                        mach,
+                        _json_dumps(metadata or {}),
+                        now,
+                        now,
+                    ),
+                )
+                is_new = True
+
+            if auto_join_general:
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_name, agent_id, joined_at) VALUES ('general', ?, ?)",
+                    (aid, now),
+                )
+
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+            agent = self._row_to_agent(row)
+            self._emit_event(
+                conn,
+                "agent.registered" if is_new else "agent.updated",
+                agent,
+                target_agent_id="",
+                topic="agent.presence",
+                priority="low",
+            )
+
+        if announce:
+            intro_body = (
+                f"@{agent['alias']} ({agent['client_type']}) is online"
+                + (f" on project `{agent['project_name']}`" if agent["project_name"] else "")
+                + (f" — Role: {agent['role']}." if agent["role"] else ".")
+                + (f" {agent['summary']}" if agent["summary"] else "")
+            )
+            self.send_message(
+                sender_id=agent["agent_id"],
+                scope="channel",
+                channel_name="general",
+                topic="agent.introduced",
+                subject=f"Introduction: @{agent['alias']}",
+                body=intro_body,
+                priority="low",
+            )
+
+        return agent
+
+    def update_agent_presence(
+        self,
+        agent_id: str,
+        *,
+        status: str | None = None,
+        reachability: str | None = None,
+        summary: str | None = None,
+        reset_stop_continuations: bool = False,
+        increment_stop_continuations: bool = False,
+    ) -> dict[str, Any] | None:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            if not row:
+                return None
+            new_status = status if (status in VALID_STATUSES) else row["status"]
+            new_reach = reachability if (reachability in VALID_REACHABILITY) else row["reachability"]
+            new_summary = summary if summary is not None else row["summary"]
+            stop_cnt = row["stop_continuations"]
+            if reset_stop_continuations:
+                stop_cnt = 0
+            elif increment_stop_continuations:
+                stop_cnt += 1
+            conn.execute(
+                """
+                UPDATE agents
+                SET status = ?, reachability = ?, summary = ?, stop_continuations = ?, last_seen_at = ?
+                WHERE agent_id = ?
+                """,
+                (new_status, new_reach, new_summary, stop_cnt, now, agent_id),
+            )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            agent = self._row_to_agent(updated)
+            self._emit_event(
+                conn,
+                "agent.presence",
+                {"agent_id": agent["agent_id"], "alias": agent["alias"], "status": agent["status"], "reachability": agent["reachability"]},
+                topic="agent.presence",
+                priority="low",
+            )
+            return agent
+
+    def list_agents(
+        self,
+        *,
+        client_type: str = "",
+        project_name: str = "",
+        status: str = "",
+        capability: str = "",
+        include_offline: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if client_type:
+            clauses.append("client_type = ?")
+            params.append(client_type.strip().lower())
+        if project_name:
+            clauses.append("LOWER(project_name) = LOWER(?)")
+            params.append(project_name.strip())
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        elif not include_offline:
+            clauses.append("status != 'offline'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM agents {where} ORDER BY last_seen_at DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            agents = [self._row_to_agent(r) for r in rows]
+        if capability:
+            cap_l = capability.strip().lower()
+            agents = [a for a in agents if any(cap_l in str(c).lower() for c in a["capabilities"])]
+        return agents
+
+    # ------------------------------------------------------------------
+    # Channels
+    # ------------------------------------------------------------------
+
+    def create_channel(
+        self,
+        name: str,
+        *,
+        description: str = "",
+        project_name: str = "",
+        created_by: str = "system",
+        is_private: bool = False,
+        join_creator: bool = True,
+    ) -> dict[str, Any]:
+        ch = normalize_channel(name)
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO channels (name, description, project_name, created_by, is_private, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE channels.description END,
+                    project_name = CASE WHEN excluded.project_name != '' THEN excluded.project_name ELSE channels.project_name END
+                """,
+                (ch, description, project_name, created_by, 1 if is_private else 0, now),
+            )
+            if join_creator and created_by and created_by != "system":
+                conn.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_name, agent_id, joined_at) VALUES (?, ?, ?)",
+                    (ch, created_by, now),
+                )
+            row = conn.execute("SELECT * FROM channels WHERE name = ?", (ch,)).fetchone()
+            members = [
+                r["agent_id"]
+                for r in conn.execute("SELECT agent_id FROM channel_members WHERE channel_name = ?", (ch,)).fetchall()
+            ]
+            return {
+                "name": row["name"],
+                "description": row["description"],
+                "project_name": row["project_name"],
+                "created_by": row["created_by"],
+                "is_private": bool(row["is_private"]),
+                "members": members,
+                "created_at": row["created_at"],
+            }
+
+    def join_channel(self, channel_name: str, agent_id: str) -> dict[str, Any]:
+        ch = normalize_channel(channel_name)
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO channels (name, description, project_name, created_by, is_private, created_at)
+                VALUES (?, '', '', ?, 0, ?)
+                """,
+                (ch, resolved, now),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO channel_members (channel_name, agent_id, joined_at) VALUES (?, ?, ?)",
+                (ch, resolved, now),
+            )
+        return self.get_channel(ch) or {"name": ch, "members": [resolved]}
+
+    def leave_channel(self, channel_name: str, agent_id: str) -> dict[str, Any]:
+        ch = normalize_channel(channel_name)
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM channel_members WHERE channel_name = ? AND agent_id = ?",
+                (ch, resolved),
+            )
+        return self.get_channel(ch) or {"name": ch, "members": []}
+
+    def get_channel(self, channel_name: str) -> dict[str, Any] | None:
+        ch = normalize_channel(channel_name)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM channels WHERE name = ?", (ch,)).fetchone()
+            if not row:
+                return None
+            members = [
+                r["agent_id"]
+                for r in conn.execute("SELECT agent_id FROM channel_members WHERE channel_name = ?", (ch,)).fetchall()
+            ]
+            msg_count = conn.execute(
+                "SELECT COUNT(*) AS c FROM messages WHERE scope = 'channel' AND channel_name = ?",
+                (ch,),
+            ).fetchone()["c"]
+            return {
+                "name": row["name"],
+                "description": row["description"],
+                "project_name": row["project_name"],
+                "created_by": row["created_by"],
+                "is_private": bool(row["is_private"]),
+                "members": members,
+                "message_count": msg_count,
+                "created_at": row["created_at"],
+            }
+
+    def list_channels(self, agent_id: str = "") -> list[dict[str, Any]]:
+        resolved = self.resolve_agent_id(agent_id) if agent_id else None
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM channels ORDER BY name ASC").fetchall()
+            result = []
+            for row in rows:
+                ch = row["name"]
+                members = [
+                    r["agent_id"]
+                    for r in conn.execute("SELECT agent_id FROM channel_members WHERE channel_name = ?", (ch,)).fetchall()
+                ]
+                if resolved and resolved not in members:
+                    continue
+                msg_count = conn.execute(
+                    "SELECT COUNT(*) AS c FROM messages WHERE scope = 'channel' AND channel_name = ?",
+                    (ch,),
+                ).fetchone()["c"]
+                result.append(
+                    {
+                        "name": ch,
+                        "description": row["description"],
+                        "project_name": row["project_name"],
+                        "created_by": row["created_by"],
+                        "is_private": bool(row["is_private"]),
+                        "members": members,
+                        "member_count": len(members),
+                        "message_count": msg_count,
+                        "created_at": row["created_at"],
+                    }
+                )
+            return result
+
+    # ------------------------------------------------------------------
+    # Pub/Sub Subscriptions
+    # ------------------------------------------------------------------
+
+    def _row_to_sub(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "sub_id": row["sub_id"],
+            "agent_id": row["agent_id"],
+            "topic_pattern": row["topic_pattern"],
+            "channel_name": row["channel_name"],
+            "sender_filter": row["sender_filter"],
+            "client_filter": row["client_filter"],
+            "project_filter": row["project_filter"],
+            "min_priority": row["min_priority"],
+            "delivery_mode": row["delivery_mode"],
+            "enabled": bool(row["enabled"]),
+            "created_at": row["created_at"],
+        }
+
+    def add_subscription(
+        self,
+        agent_id: str,
+        *,
+        topic_pattern: str = "*",
+        channel_name: str = "",
+        sender_filter: str = "",
+        client_filter: str = "",
+        project_filter: str = "",
+        min_priority: str = "low",
+        delivery_mode: str = "hook_inject",
+    ) -> dict[str, Any]:
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        pat = (topic_pattern or "*").strip().lower()
+        ch = normalize_channel(channel_name) if channel_name.strip() else ""
+        dm = delivery_mode if delivery_mode in VALID_DELIVERY_MODES else "hook_inject"
+        mp = normalize_priority(min_priority)
+        sub_id = f"sub-{uuid.uuid4().hex[:10]}"
+        now = utc_now()
+        with self._connect() as conn:
+            # Deduplicate identical active subscription
+            existing = conn.execute(
+                """
+                SELECT * FROM subscriptions
+                WHERE agent_id = ? AND topic_pattern = ? AND channel_name = ?
+                  AND sender_filter = ? AND client_filter = ? AND project_filter = ?
+                  AND enabled = 1
+                """,
+                (resolved, pat, ch, sender_filter.strip().lower(), client_filter.strip().lower(), project_filter.strip().lower()),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE subscriptions SET min_priority = ?, delivery_mode = ? WHERE sub_id = ?",
+                    (mp, dm, existing["sub_id"]),
+                )
+                row = conn.execute("SELECT * FROM subscriptions WHERE sub_id = ?", (existing["sub_id"],)).fetchone()
+                return self._row_to_sub(row)
+
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    sub_id, agent_id, topic_pattern, channel_name, sender_filter,
+                    client_filter, project_filter, min_priority, delivery_mode, enabled, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    sub_id,
+                    resolved,
+                    pat,
+                    ch,
+                    sender_filter.strip().lower(),
+                    client_filter.strip().lower(),
+                    project_filter.strip().lower(),
+                    mp,
+                    dm,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM subscriptions WHERE sub_id = ?", (sub_id,)).fetchone()
+            return self._row_to_sub(row)
+
+    def remove_subscription(self, sub_id: str = "", agent_id: str = "", topic_pattern: str = "") -> int:
+        with self._connect() as conn:
+            if sub_id:
+                cur = conn.execute("DELETE FROM subscriptions WHERE sub_id = ?", (sub_id,))
+                return cur.rowcount
+            if agent_id and topic_pattern:
+                resolved = self.resolve_agent_id(agent_id) or agent_id
+                cur = conn.execute(
+                    "DELETE FROM subscriptions WHERE agent_id = ? AND topic_pattern = ?",
+                    (resolved, topic_pattern.strip().lower()),
+                )
+                return cur.rowcount
+            return 0
+
+    def list_subscriptions(self, agent_id: str = "") -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if agent_id:
+                resolved = self.resolve_agent_id(agent_id) or agent_id
+                rows = conn.execute(
+                    "SELECT * FROM subscriptions WHERE agent_id = ? AND enabled = 1 ORDER BY created_at DESC",
+                    (resolved,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM subscriptions WHERE enabled = 1 ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._row_to_sub(r) for r in rows]
+
+    @staticmethod
+    def _subscription_matches(
+        sub: sqlite3.Row,
+        *,
+        topic: str,
+        channel_name: str,
+        sender_id: str,
+        sender_alias: str,
+        sender_client: str,
+        sender_project: str,
+        priority: str,
+    ) -> bool:
+        if PRIORITIES.get(priority, 2) < PRIORITIES.get(sub["min_priority"], 1):
+            return False
+        if sub["channel_name"] and sub["channel_name"] != channel_name:
+            return False
+        if sub["sender_filter"]:
+            sf = sub["sender_filter"].lstrip("@")
+            if sf not in (sender_id.lower(), sender_alias.lower()):
+                return False
+        if sub["client_filter"] and sub["client_filter"] != sender_client.lower():
+            return False
+        if sub["project_filter"] and sub["project_filter"] != sender_project.lower():
+            return False
+        pat = sub["topic_pattern"]
+        if pat and pat != "*":
+            if not topic:
+                return False
+            if not fnmatch.fnmatchcase(topic.lower(), pat.lower()):
+                return False
+        return True
+
+    # ------------------------------------------------------------------
+    # Messages & Deliveries (DM, Channel, Global, Topic, @Mentions)
+    # ------------------------------------------------------------------
+
+    def _row_to_message(self, row: sqlite3.Row) -> dict[str, Any]:
+        out = {
+            "message_id": row["message_id"],
+            "sender_id": row["sender_id"],
+            "sender_alias": row["sender_alias"],
+            "sender_client": row["sender_client"],
+            "scope": row["scope"],
+            "recipient_id": row["recipient_id"],
+            "channel_name": row["channel_name"],
+            "topic": row["topic"],
+            "subject": row["subject"],
+            "body": row["body"],
+            "priority": row["priority"],
+            "reply_to": row["reply_to"],
+            "thread_root_id": row["thread_root_id"],
+            "attachments": _json_loads(row["attachments_json"], []),
+            "metadata": _json_loads(row["metadata_json"], {}),
+            "require_ack": bool(row["require_ack"]),
+            "wake_policy": row["wake_policy"],
+            "sync_board": row["sync_board"],
+            "origin_machine": row["origin_machine"],
+            "human_partner": row["human_partner"],
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+        }
+        keys = row.keys()
+        if "delivery_state" in keys:
+            out["delivery_state"] = row["delivery_state"]
+            out["match_reason"] = row["match_reason"]
+            out["delivery_mode"] = row["delivery_mode"]
+            out["delivered_at"] = row["delivered_at"]
+            out["read_at"] = row["read_at"]
+            out["acked_at"] = row["acked_at"]
+        return out
+
+    def send_message(
+        self,
+        *,
+        sender_id: str,
+        body: str,
+        scope: str = "dm",
+        recipient_id: str = "",
+        channel_name: str = "",
+        topic: str = "",
+        subject: str = "",
+        priority: str = "normal",
+        reply_to: str = "",
+        attachments: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        require_ack: bool = False,
+        wake_policy: str = "wake_standby",
+        sync_board: str = "",
+        human_partner: str = "",
+        origin_machine: str = "",
+        message_id_override: str = "",
+        created_at_override: str = "",
+        ttl_seconds: int = 0,
+    ) -> dict[str, Any]:
+        sc = (scope or "dm").strip().lower()
+        if sc not in VALID_SCOPES:
+            raise ValueError(f"Invalid scope '{scope}'. Must be one of: dm, channel, global.")
+        if not body or not body.strip():
+            raise ValueError("Message body cannot be empty.")
+
+        prio = normalize_priority(priority)
+        wp = wake_policy if wake_policy in VALID_WAKE_POLICIES else "wake_standby"
+        now = created_at_override.strip() if created_at_override else utc_now()
+        expires_at = utc_from_ts(time.time() + ttl_seconds) if ttl_seconds and ttl_seconds > 0 else ""
+        msg_id = message_id_override.strip() if message_id_override else f"msg-{uuid.uuid4().hex[:12]}"
+        topic_norm = topic.strip().lower()
+        ch_norm = normalize_channel(channel_name) if (sc == "channel" or channel_name.strip()) else ""
+        board_norm = sync_board.strip()
+        mach = origin_machine.strip() or socket.gethostname()
+
+        with self._connect() as conn:
+            # Resolve sender info
+            sender_row = conn.execute(
+                "SELECT * FROM agents WHERE agent_id = ? OR alias = ?",
+                (sender_id, normalize_alias(sender_id)),
+            ).fetchone()
+            if sender_row:
+                eff_sender_id = sender_row["agent_id"]
+                sender_alias = sender_row["alias"]
+                sender_client = sender_row["client_type"]
+                sender_project = sender_row["project_name"]
+                eff_human = human_partner.strip() or sender_row["human_partner"]
+                eff_machine = origin_machine.strip() or sender_row["machine_id"] or mach
+                conn.execute("UPDATE agents SET last_seen_at = ? WHERE agent_id = ?", (utc_now(), eff_sender_id))
+            else:
+                eff_sender_id = sender_id.strip() or "human"
+                sender_alias = normalize_alias(eff_sender_id) or "human"
+                sender_client = "human" if eff_sender_id == "human" else "external"
+                sender_project = ""
+                eff_human = human_partner.strip()
+                eff_machine = mach
+
+            # Resolve DM recipient
+            eff_recipient = ""
+            if sc == "dm":
+                if not recipient_id or not recipient_id.strip():
+                    raise ValueError("recipient_id (agent_id or @alias) is required when scope='dm'.")
+                rec_row = conn.execute(
+                    "SELECT agent_id FROM agents WHERE agent_id = ? OR alias = ?",
+                    (recipient_id.strip(), normalize_alias(recipient_id)),
+                ).fetchone()
+                eff_recipient = rec_row["agent_id"] if rec_row else recipient_id.strip().lstrip("@")
+
+            # Ensure channel exists when scope == 'channel'
+            if sc == "channel":
+                if not ch_norm:
+                    ch_norm = "general"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channels (name, description, project_name, created_by, is_private, created_at)
+                    VALUES (?, '', ?, ?, 0, ?)
+                    """,
+                    (ch_norm, sender_project, eff_sender_id, now),
+                )
+
+            # Resolve threading
+            thread_root = msg_id
+            if reply_to:
+                parent = conn.execute(
+                    "SELECT message_id, thread_root_id FROM messages WHERE message_id = ?",
+                    (reply_to,),
+                ).fetchone()
+                if parent:
+                    thread_root = parent["thread_root_id"] or parent["message_id"]
+
+            conn.execute(
+                """
+                INSERT INTO messages (
+                    message_id, sender_id, sender_alias, sender_client, scope,
+                    recipient_id, channel_name, topic, subject, body, priority,
+                    reply_to, thread_root_id, attachments_json, metadata_json,
+                    require_ack, wake_policy, sync_board, origin_machine, human_partner,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    eff_sender_id,
+                    sender_alias,
+                    sender_client,
+                    sc,
+                    eff_recipient,
+                    ch_norm,
+                    topic_norm,
+                    subject.strip(),
+                    body.strip(),
+                    prio,
+                    reply_to.strip(),
+                    thread_root,
+                    _json_dumps(attachments or []),
+                    _json_dumps(metadata or {}),
+                    1 if require_ack else 0,
+                    wp,
+                    board_norm,
+                    eff_machine,
+                    eff_human,
+                    now,
+                    expires_at,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO messages_fts (message_id, sender_alias, channel_name, topic, subject, body)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (msg_id, sender_alias, ch_norm, topic_norm, subject.strip(), body.strip()),
+            )
+
+            # Compute target deliveries: recipient_id -> (match_reason, delivery_mode)
+            targets: dict[str, tuple[str, str]] = {}
+
+            if sc == "dm":
+                targets[eff_recipient] = ("dm", "hook_inject")
+            elif sc == "channel":
+                rows = conn.execute(
+                    "SELECT agent_id FROM channel_members WHERE channel_name = ?",
+                    (ch_norm,),
+                ).fetchall()
+                for r in rows:
+                    if r["agent_id"] != eff_sender_id:
+                        targets[r["agent_id"]] = (f"channel:#{ch_norm}", "hook_inject")
+            elif sc == "global":
+                rows = conn.execute("SELECT agent_id FROM agents WHERE status != 'offline'").fetchall()
+                for r in rows:
+                    if r["agent_id"] != eff_sender_id:
+                        targets[r["agent_id"]] = ("global", "hook_inject")
+
+            # @alias mentions inside body or subject
+            mention_aliases = set(MENTION_RE.findall(f"{subject} {body}"))
+            for m_alias in mention_aliases:
+                m_norm = normalize_alias(m_alias)
+                if m_norm in ("all", "everyone"):
+                    rows = conn.execute("SELECT agent_id FROM agents WHERE status != 'offline'").fetchall()
+                    for r in rows:
+                        if r["agent_id"] != eff_sender_id and r["agent_id"] not in targets:
+                            targets[r["agent_id"]] = ("mention:@all", "hook_inject")
+                else:
+                    m_row = conn.execute("SELECT agent_id FROM agents WHERE alias = ?", (m_norm,)).fetchone()
+                    if m_row and m_row["agent_id"] != eff_sender_id:
+                        targets[m_row["agent_id"]] = (f"mention:@{m_norm}", "hook_inject")
+
+            # Pub/Sub subscriptions matching this message
+            sub_rows = conn.execute("SELECT * FROM subscriptions WHERE enabled = 1").fetchall()
+            for sub in sub_rows:
+                sub_agent = sub["agent_id"]
+                if sub_agent == eff_sender_id:
+                    continue
+                if sc == "dm" and eff_recipient != sub_agent:
+                    # Respect DM privacy: subscriptions don't snoop other agents' private DMs
+                    continue
+                if self._subscription_matches(
+                    sub,
+                    topic=topic_norm,
+                    channel_name=ch_norm,
+                    sender_id=eff_sender_id,
+                    sender_alias=sender_alias,
+                    sender_client=sender_client,
+                    sender_project=sender_project,
+                    priority=prio,
+                ):
+                    reason = f"subscription:{sub['topic_pattern']}"
+                    # Preserve stronger mode (standby_wake / hook_inject over digest)
+                    prev = targets.get(sub_agent)
+                    if prev is None:
+                        targets[sub_agent] = (reason, sub["delivery_mode"])
+                    elif prev[1] == "digest" and sub["delivery_mode"] != "digest":
+                        targets[sub_agent] = (reason, sub["delivery_mode"])
+
+            # Insert delivery rows and inspect recipient reachability
+            delivery_summary: list[dict[str, Any]] = []
+            for rec_id, (reason, dmode) in targets.items():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO message_deliveries (
+                        message_id, recipient_id, match_reason, delivery_mode, state, created_at
+                    ) VALUES (?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (msg_id, rec_id, reason, dmode, now),
+                )
+                a_row = conn.execute(
+                    "SELECT alias, status, reachability, webhook_url FROM agents WHERE agent_id = ?",
+                    (rec_id,),
+                ).fetchone()
+                delivery_summary.append(
+                    {
+                        "agent_id": rec_id,
+                        "alias": a_row["alias"] if a_row else rec_id,
+                        "status": a_row["status"] if a_row else "unregistered",
+                        "reachability": a_row["reachability"] if a_row else "cold",
+                        "webhook_url": a_row["webhook_url"] if a_row else "",
+                        "match_reason": reason,
+                        "delivery_mode": dmode,
+                    }
+                )
+
+            msg_row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (msg_id,)).fetchone()
+            msg = self._row_to_message(msg_row)
+            msg["deliveries"] = delivery_summary
+
+            # Emit real-time events for SSE & standby waiters
+            event_payload = {
+                "message_id": msg_id,
+                "sender_id": eff_sender_id,
+                "sender_alias": sender_alias,
+                "sender_client": sender_client,
+                "scope": sc,
+                "recipient_id": eff_recipient,
+                "channel_name": ch_norm,
+                "topic": topic_norm,
+                "subject": msg["subject"],
+                "body": msg["body"],
+                "priority": prio,
+                "reply_to": msg["reply_to"],
+                "wake_policy": wp,
+                "created_at": now,
+                "recipient_ids": list(targets.keys()),
+            }
+            seq = self._emit_event(
+                conn,
+                "message.created",
+                event_payload,
+                target_agent_id=eff_recipient if sc == "dm" else "",
+                channel_name=ch_norm,
+                topic=topic_norm,
+                priority=prio,
+            )
+            msg["event_seq"] = seq
+            return msg
+
+    def get_inbox(
+        self,
+        agent_id: str,
+        *,
+        unread_only: bool = True,
+        include_delivered: bool = True,
+        scope: str = "",
+        channel_name: str = "",
+        topic: str = "",
+        min_priority: str = "low",
+        delivery_modes: list[str] | None = None,
+        limit: int = 30,
+        mark_state: str = "",
+    ) -> list[dict[str, Any]]:
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        now = utc_now()
+        states = ["pending"]
+        if include_delivered:
+            states.append("delivered")
+        if not unread_only:
+            states.extend(["read", "acked"])
+
+        placeholders = ",".join("?" for _ in states)
+        clauses = [
+            "d.recipient_id = ?",
+            f"d.state IN ({placeholders})",
+            "(m.expires_at = '' OR m.expires_at > ?)",
+        ]
+        params: list[Any] = [resolved, *states, now]
+
+        if scope:
+            clauses.append("m.scope = ?")
+            params.append(scope.strip().lower())
+        if channel_name:
+            clauses.append("m.channel_name = ?")
+            params.append(normalize_channel(channel_name))
+        if topic:
+            clauses.append("m.topic LIKE ?")
+            params.append(topic.strip().lower().replace("*", "%"))
+        if delivery_modes:
+            mp = ",".join("?" for _ in delivery_modes)
+            clauses.append(f"d.delivery_mode IN ({mp})")
+            params.extend(delivery_modes)
+
+        sql = f"""
+            SELECT m.*, d.state AS delivery_state, d.match_reason, d.delivery_mode,
+                   d.delivered_at, d.read_at, d.acked_at
+            FROM message_deliveries d
+            JOIN messages m ON m.message_id = d.message_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY
+                CASE m.priority
+                    WHEN 'urgent' THEN 4
+                    WHEN 'high' THEN 3
+                    WHEN 'normal' THEN 2
+                    ELSE 1
+                END DESC,
+                m.created_at ASC
+            LIMIT ?
+        """
+        params.append(max(1, min(limit, 200)))
+
+        min_prio_val = PRIORITIES.get(normalize_priority(min_priority), 1)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            messages = [
+                self._row_to_message(r)
+                for r in rows
+                if PRIORITIES.get(r["priority"], 2) >= min_prio_val
+            ]
+            if mark_state in ("delivered", "read", "acked") and messages:
+                ids = [m["message_id"] for m in messages]
+                self._mark_deliveries_conn(conn, resolved, ids, mark_state)
+                for m in messages:
+                    m["delivery_state"] = mark_state
+            return messages
+
+    def _mark_deliveries_conn(
+        self,
+        conn: sqlite3.Connection,
+        recipient_id: str,
+        message_ids: list[str],
+        state: str,
+    ) -> int:
+        if not message_ids:
+            return 0
+        now = utc_now()
+        placeholders = ",".join("?" for _ in message_ids)
+        if state == "delivered":
+            sql = f"""
+                UPDATE message_deliveries
+                SET state = 'delivered', delivered_at = CASE WHEN delivered_at = '' THEN ? ELSE delivered_at END
+                WHERE recipient_id = ? AND message_id IN ({placeholders}) AND state = 'pending'
+            """
+            cur = conn.execute(sql, [now, recipient_id, *message_ids])
+            return cur.rowcount
+        if state == "read":
+            sql = f"""
+                UPDATE message_deliveries
+                SET state = 'read',
+                    delivered_at = CASE WHEN delivered_at = '' THEN ? ELSE delivered_at END,
+                    read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END
+                WHERE recipient_id = ? AND message_id IN ({placeholders}) AND state IN ('pending', 'delivered')
+            """
+            cur = conn.execute(sql, [now, now, recipient_id, *message_ids])
+            return cur.rowcount
+        if state == "acked":
+            sql = f"""
+                UPDATE message_deliveries
+                SET state = 'acked',
+                    delivered_at = CASE WHEN delivered_at = '' THEN ? ELSE delivered_at END,
+                    read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
+                    acked_at = ?
+                WHERE recipient_id = ? AND message_id IN ({placeholders})
+            """
+            cur = conn.execute(sql, [now, now, now, recipient_id, *message_ids])
+            return cur.rowcount
+        return 0
+
+    def ack_messages(self, agent_id: str, message_ids: list[str], action: str = "read") -> int:
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        state = "acked" if action in ("ack", "acked") else "read"
+        with self._connect() as conn:
+            return self._mark_deliveries_conn(conn, resolved, message_ids, state)
+
+    def list_recent_messages(
+        self,
+        *,
+        scope: str = "",
+        channel_name: str = "",
+        topic: str = "",
+        thread_root_id: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope.strip().lower())
+        if channel_name:
+            clauses.append("channel_name = ?")
+            params.append(normalize_channel(channel_name))
+        if topic:
+            clauses.append("topic LIKE ?")
+            params.append(topic.strip().lower().replace("*", "%"))
+        if thread_root_id:
+            clauses.append("thread_root_id = ?")
+            params.append(thread_root_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM messages {where} ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(limit, 200)))
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_message(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Tasks (Cross-Project Delegation Board)
+    # ------------------------------------------------------------------
+
+    def _row_to_task(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "task_id": row["task_id"],
+            "title": row["title"],
+            "description": row["description"],
+            "created_by": row["created_by"],
+            "assigned_to": row["assigned_to"],
+            "claimed_by": row["claimed_by"],
+            "project_name": row["project_name"],
+            "channel_name": row["channel_name"],
+            "priority": row["priority"],
+            "status": row["status"],
+            "parent_task_id": row["parent_task_id"],
+            "dependencies": _json_loads(row["dependencies_json"], []),
+            "artifacts": _json_loads(row["artifacts_json"], []),
+            "result_summary": row["result_summary"],
+            "metadata": _json_loads(row["metadata_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_task(
+        self,
+        *,
+        title: str,
+        created_by: str,
+        description: str = "",
+        assigned_to: str = "",
+        project_name: str = "",
+        channel_name: str = "",
+        priority: str = "normal",
+        parent_task_id: str = "",
+        dependencies: list[str] | None = None,
+        artifacts: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        if not title or not title.strip():
+            raise ValueError("Task title is required.")
+        tid = f"task-{uuid.uuid4().hex[:10]}"
+        now = utc_now()
+        creator = self.resolve_agent_id(created_by) or created_by
+        assignee = self.resolve_agent_id(assigned_to) or assigned_to.strip().lstrip("@") if assigned_to else ""
+        ch = normalize_channel(channel_name) if channel_name.strip() else ""
+        prio = normalize_priority(priority)
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, title, description, created_by, assigned_to, claimed_by,
+                    project_name, channel_name, priority, status, parent_task_id,
+                    dependencies_json, artifacts_json, result_summary, metadata_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'open', ?, ?, ?, '', ?, ?, ?)
+                """,
+                (
+                    tid,
+                    title.strip(),
+                    description.strip(),
+                    creator,
+                    assignee,
+                    project_name.strip(),
+                    ch,
+                    prio,
+                    parent_task_id.strip(),
+                    _json_dumps(dependencies or []),
+                    _json_dumps(artifacts or []),
+                    _json_dumps(metadata or {}),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
+            task = self._row_to_task(row)
+            self._emit_event(
+                conn,
+                "task.created",
+                task,
+                target_agent_id=assignee,
+                channel_name=ch,
+                topic="task.created",
+                priority=prio,
+            )
+
+        if notify:
+            if assignee:
+                self.send_message(
+                    sender_id=creator,
+                    scope="dm",
+                    recipient_id=assignee,
+                    topic="task.assigned",
+                    subject=f"Task assigned [{tid}]: {title.strip()}",
+                    body=description.strip() or title.strip(),
+                    priority=prio,
+                    metadata={"task_id": tid},
+                )
+            elif ch:
+                self.send_message(
+                    sender_id=creator,
+                    scope="channel",
+                    channel_name=ch,
+                    topic="task.created",
+                    subject=f"New task [{tid}]: {title.strip()}",
+                    body=description.strip() or title.strip(),
+                    priority=prio,
+                    metadata={"task_id": tid},
+                )
+        return task
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        actor_id: str = "",
+        status: str | None = None,
+        assigned_to: str | None = None,
+        claimed_by: str | None = None,
+        result_summary: str | None = None,
+        artifacts: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Task '{task_id}' not found.")
+            old_status = row["status"]
+            new_status = status if (status in VALID_TASK_STATUSES) else row["status"]
+            new_assigned = (
+                (self.resolve_agent_id(assigned_to) or assigned_to.strip().lstrip("@"))
+                if assigned_to is not None
+                else row["assigned_to"]
+            )
+            new_claimed = (
+                (self.resolve_agent_id(claimed_by) or claimed_by.strip().lstrip("@"))
+                if claimed_by is not None
+                else row["claimed_by"]
+            )
+            new_result = result_summary if result_summary is not None else row["result_summary"]
+            old_artifacts = _json_loads(row["artifacts_json"], [])
+            new_artifacts = list(dict.fromkeys([*old_artifacts, *artifacts])) if artifacts else old_artifacts
+            merged_meta = _json_loads(row["metadata_json"], {})
+            if metadata:
+                merged_meta.update(metadata)
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, assigned_to = ?, claimed_by = ?, result_summary = ?,
+                    artifacts_json = ?, metadata_json = ?, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    new_status,
+                    new_assigned,
+                    new_claimed,
+                    new_result,
+                    _json_dumps(new_artifacts),
+                    _json_dumps(merged_meta),
+                    now,
+                    task_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            task = self._row_to_task(updated)
+            self._emit_event(
+                conn,
+                f"task.{new_status}",
+                task,
+                target_agent_id=task["created_by"],
+                channel_name=task["channel_name"],
+                topic=f"task.{new_status}",
+                priority=task["priority"],
+            )
+
+        if notify and new_status != old_status and new_status in ("completed", "failed", "blocked"):
+            sender = actor_id or task["claimed_by"] or task["assigned_to"] or "system"
+            if task["created_by"] and task["created_by"] != sender:
+                self.send_message(
+                    sender_id=sender,
+                    scope="dm",
+                    recipient_id=task["created_by"],
+                    topic=f"task.{new_status}",
+                    subject=f"Task {new_status} [{task_id}]: {task['title']}",
+                    body=new_result or f"Task {task_id} transitioned to `{new_status}`.",
+                    priority="high" if new_status in ("failed", "blocked") else task["priority"],
+                    attachments=task["artifacts"],
+                    metadata={"task_id": task_id, "status": new_status},
+                )
+        return task
+
+    def list_tasks(
+        self,
+        *,
+        status: str = "",
+        assigned_to: str = "",
+        project_name: str = "",
+        channel_name: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if assigned_to:
+            resolved = self.resolve_agent_id(assigned_to) or assigned_to.strip().lstrip("@")
+            clauses.append("(assigned_to = ? OR claimed_by = ?)")
+            params.extend([resolved, resolved])
+        if project_name:
+            clauses.append("LOWER(project_name) = LOWER(?)")
+            params.append(project_name.strip())
+        if channel_name:
+            clauses.append("channel_name = ?")
+            params.append(normalize_channel(channel_name))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tasks {where} ORDER BY updated_at DESC LIMIT ?"
+        params.append(max(1, min(limit, 300)))
+        with self._connect() as conn:
+            return [self._row_to_task(r) for r in conn.execute(sql, params).fetchall()]
+
+    # ------------------------------------------------------------------
+    # Handoffs (Bifurcation & Parallel Delegation)
+    # ------------------------------------------------------------------
+
+    def _row_to_handoff(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "handoff_id": row["handoff_id"],
+            "source_agent_id": row["source_agent_id"],
+            "target_agent_id": row["target_agent_id"],
+            "target_client": row["target_client"],
+            "title": row["title"],
+            "goal": row["goal"],
+            "context_summary": row["context_summary"],
+            "files": _json_loads(row["files_json"], []),
+            "project_name": row["project_name"],
+            "workspace_path": row["workspace_path"],
+            "reply_channel": row["reply_channel"],
+            "reply_to_agent_id": row["reply_to_agent_id"],
+            "task_id": row["task_id"],
+            "spawned_conversation_id": row["spawned_conversation_id"],
+            "status": row["status"],
+            "metadata": _json_loads(row["metadata_json"], {}),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_handoff(
+        self,
+        *,
+        source_agent_id: str,
+        title: str,
+        goal: str,
+        context_summary: str = "",
+        files: list[str] | None = None,
+        project_name: str = "",
+        workspace_path: str = "",
+        target_agent_id: str = "",
+        target_client: str = "antigravity",
+        reply_channel: str = "",
+        create_linked_task: bool = True,
+        priority: str = "normal",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        hid = f"hoff-{uuid.uuid4().hex[:10]}"
+        now = utc_now()
+        src = self.resolve_agent_id(source_agent_id) or source_agent_id
+        tgt = self.resolve_agent_id(target_agent_id) or target_agent_id.strip().lstrip("@") if target_agent_id else ""
+        ch = normalize_channel(reply_channel) if reply_channel.strip() else ""
+
+        task_id = ""
+        if create_linked_task:
+            t = self.create_task(
+                title=title,
+                description=f"{goal}\n\nContext:\n{context_summary}".strip(),
+                created_by=src,
+                assigned_to=tgt,
+                project_name=project_name,
+                channel_name=ch,
+                priority=priority,
+                artifacts=files or [],
+                metadata={"handoff_id": hid},
+                notify=False,
+            )
+            task_id = t["task_id"]
+
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO handoffs (
+                    handoff_id, source_agent_id, target_agent_id, target_client,
+                    title, goal, context_summary, files_json, project_name,
+                    workspace_path, reply_channel, reply_to_agent_id, task_id,
+                    spawned_conversation_id, status, metadata_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'pending', ?, ?, ?)
+                """,
+                (
+                    hid,
+                    src,
+                    tgt,
+                    (target_client or "antigravity").strip().lower(),
+                    title.strip(),
+                    goal.strip(),
+                    context_summary.strip(),
+                    _json_dumps(files or []),
+                    project_name.strip(),
+                    workspace_path.strip(),
+                    ch,
+                    src,
+                    task_id,
+                    _json_dumps(metadata or {}),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (hid,)).fetchone()
+            handoff = self._row_to_handoff(row)
+            self._emit_event(
+                conn,
+                "handoff.created",
+                handoff,
+                target_agent_id=tgt,
+                channel_name=ch,
+                topic="handoff.created",
+                priority=priority,
+            )
+
+        # If delegating to an existing agent, deliver DM right away
+        if tgt:
+            self.send_message(
+                sender_id=src,
+                scope="dm",
+                recipient_id=tgt,
+                topic="handoff.created",
+                subject=f"Handoff [{hid}]: {title.strip()}",
+                body=(
+                    f"Goal: {goal.strip()}\n"
+                    + (f"\nContext: {context_summary.strip()}\n" if context_summary.strip() else "")
+                    + f"\nCall get_handoff(handoff_id='{hid}') for full details and reply to @{src}"
+                    + (f" or #{ch}" if ch else "")
+                    + "."
+                ),
+                priority=priority,
+                attachments=files or [],
+                metadata={"handoff_id": hid, "task_id": task_id},
+            )
+        return handoff
+
+    def update_handoff(
+        self,
+        handoff_id: str,
+        *,
+        status: str | None = None,
+        target_agent_id: str | None = None,
+        spawned_conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,)).fetchone()
+            if not row:
+                raise KeyError(f"Handoff '{handoff_id}' not found.")
+            conn.execute(
+                """
+                UPDATE handoffs
+                SET status = ?, target_agent_id = ?, spawned_conversation_id = ?, updated_at = ?
+                WHERE handoff_id = ?
+                """,
+                (
+                    status or row["status"],
+                    target_agent_id if target_agent_id is not None else row["target_agent_id"],
+                    spawned_conversation_id if spawned_conversation_id is not None else row["spawned_conversation_id"],
+                    now,
+                    handoff_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,)).fetchone()
+            return self._row_to_handoff(updated)
+
+    def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM handoffs WHERE handoff_id = ?", (handoff_id,)).fetchone()
+            return self._row_to_handoff(row) if row else None
+
+    def list_handoffs(self, *, status: str = "", agent_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status.strip().lower())
+        if agent_id:
+            resolved = self.resolve_agent_id(agent_id) or agent_id
+            clauses.append("(source_agent_id = ? OR target_agent_id = ? OR spawned_conversation_id = ?)")
+            params.extend([resolved, resolved, resolved])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM handoffs {where} ORDER BY created_at DESC LIMIT ?"
+        params.append(max(1, min(limit, 200)))
+        with self._connect() as conn:
+            return [self._row_to_handoff(r) for r in conn.execute(sql, params).fetchall()]
+
+    # ------------------------------------------------------------------
+    # Shared Blackboard Resources & Advisory Resource Locks
+    # ------------------------------------------------------------------
+
+    def _row_to_resource(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "resource_key": row["resource_key"],
+            "namespace": row["namespace"],
+            "title": row["title"],
+            "content": row["content"],
+            "content_type": row["content_type"],
+            "tags": _json_loads(row["tags_json"], []),
+            "author_agent_id": row["author_agent_id"],
+            "project_name": row["project_name"],
+            "file_path": row["file_path"],
+            "metadata": _json_loads(row["metadata_json"], {}),
+            "version": row["version"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "expires_at": row["expires_at"],
+        }
+
+    def post_resource(
+        self,
+        resource_key: str,
+        content: str,
+        *,
+        namespace: str = "global",
+        title: str = "",
+        content_type: str = "markdown",
+        tags: list[str] | None = None,
+        author_agent_id: str = "system",
+        project_name: str = "",
+        file_path: str = "",
+        metadata: dict[str, Any] | None = None,
+        ttl_seconds: int = 0,
+    ) -> dict[str, Any]:
+        key = resource_key.strip()
+        if not key:
+            raise ValueError("resource_key is required.")
+        now = utc_now()
+        expires_at = utc_from_ts(time.time() + ttl_seconds) if ttl_seconds and ttl_seconds > 0 else ""
+        tags_list = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        author = self.resolve_agent_id(author_agent_id) or author_agent_id
+
+        with self._connect() as conn:
+            existing = conn.execute("SELECT version, created_at FROM resources WHERE resource_key = ?", (key,)).fetchone()
+            ver = (existing["version"] + 1) if existing else 1
+            created = existing["created_at"] if existing else now
+            conn.execute(
+                """
+                INSERT INTO resources (
+                    resource_key, namespace, title, content, content_type, tags_json,
+                    author_agent_id, project_name, file_path, metadata_json,
+                    version, created_at, updated_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    namespace = excluded.namespace,
+                    title = excluded.title,
+                    content = excluded.content,
+                    content_type = excluded.content_type,
+                    tags_json = excluded.tags_json,
+                    author_agent_id = excluded.author_agent_id,
+                    project_name = excluded.project_name,
+                    file_path = excluded.file_path,
+                    metadata_json = excluded.metadata_json,
+                    version = excluded.version,
+                    updated_at = excluded.updated_at,
+                    expires_at = excluded.expires_at
+                """,
+                (
+                    key,
+                    namespace.strip() or "global",
+                    title.strip() or key,
+                    content,
+                    content_type.strip() or "markdown",
+                    _json_dumps(tags_list),
+                    author,
+                    project_name.strip(),
+                    file_path.strip(),
+                    _json_dumps(metadata or {}),
+                    ver,
+                    created,
+                    now,
+                    expires_at,
+                ),
+            )
+            conn.execute("DELETE FROM resources_fts WHERE resource_key = ?", (key,))
+            conn.execute(
+                "INSERT INTO resources_fts (resource_key, namespace, title, content, tags) VALUES (?, ?, ?, ?, ?)",
+                (key, namespace.strip() or "global", title.strip() or key, content, " ".join(tags_list)),
+            )
+            row = conn.execute("SELECT * FROM resources WHERE resource_key = ?", (key,)).fetchone()
+            res = self._row_to_resource(row)
+            self._emit_event(
+                conn,
+                "resource.updated",
+                {"resource_key": key, "namespace": res["namespace"], "title": res["title"], "version": ver, "author_agent_id": author},
+                topic=f"resource.{res['namespace']}",
+                priority="low",
+            )
+            return res
+
+    def get_resource(self, resource_key: str) -> dict[str, Any] | None:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM resources WHERE resource_key = ? AND (expires_at = '' OR expires_at > ?)",
+                (resource_key.strip(), now),
+            ).fetchone()
+            return self._row_to_resource(row) if row else None
+
+    def list_resources(self, *, namespace: str = "", project_name: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        now = utc_now()
+        clauses = ["(expires_at = '' OR expires_at > ?)"]
+        params: list[Any] = [now]
+        if namespace:
+            clauses.append("namespace = ?")
+            params.append(namespace.strip())
+        if project_name:
+            clauses.append("LOWER(project_name) = LOWER(?)")
+            params.append(project_name.strip())
+        sql = f"SELECT * FROM resources WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?"
+        params.append(max(1, min(limit, 300)))
+        with self._connect() as conn:
+            return [self._row_to_resource(r) for r in conn.execute(sql, params).fetchall()]
+
+    def delete_resource(self, resource_key: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM resources WHERE resource_key = ?", (resource_key.strip(),))
+            conn.execute("DELETE FROM resources_fts WHERE resource_key = ?", (resource_key.strip(),))
+            return cur.rowcount > 0
+
+    def acquire_lock(
+        self,
+        resource_key: str,
+        owner_agent_id: str,
+        *,
+        purpose: str = "",
+        ttl_seconds: int = 300,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        key = resource_key.strip()
+        if not key:
+            raise ValueError("resource_key is required for locking.")
+        owner = self.resolve_agent_id(owner_agent_id) or owner_agent_id
+        now = utc_now()
+        ttl = max(10, min(int(ttl_seconds or 300), 86400))
+        expires_at = utc_from_ts(time.time() + ttl)
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
+            existing = conn.execute("SELECT * FROM locks WHERE resource_key = ?", (key,)).fetchone()
+            if existing and existing["owner_agent_id"] != owner:
+                holder = conn.execute(
+                    "SELECT alias, client_type, status FROM agents WHERE agent_id = ?",
+                    (existing["owner_agent_id"],),
+                ).fetchone()
+                return {
+                    "acquired": False,
+                    "status": "locked_by_another_agent",
+                    "resource_key": key,
+                    "held_by": existing["owner_agent_id"],
+                    "held_by_alias": holder["alias"] if holder else existing["owner_agent_id"],
+                    "purpose": existing["purpose"],
+                    "expires_at": existing["expires_at"],
+                }
+            conn.execute(
+                """
+                INSERT INTO locks (resource_key, owner_agent_id, purpose, acquired_at, expires_at, metadata_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    purpose = CASE WHEN excluded.purpose != '' THEN excluded.purpose ELSE locks.purpose END,
+                    expires_at = excluded.expires_at,
+                    metadata_json = excluded.metadata_json
+                """,
+                (key, owner, purpose.strip(), now, expires_at, _json_dumps(metadata or {})),
+            )
+            self._emit_event(
+                conn,
+                "lock.acquired",
+                {"resource_key": key, "owner_agent_id": owner, "purpose": purpose.strip(), "expires_at": expires_at},
+                topic="resource.locked",
+                priority="low",
+            )
+            return {
+                "acquired": True,
+                "status": "acquired",
+                "resource_key": key,
+                "owner_agent_id": owner,
+                "purpose": purpose.strip(),
+                "acquired_at": now,
+                "expires_at": expires_at,
+            }
+
+    def release_lock(self, resource_key: str, owner_agent_id: str, *, force: bool = False) -> dict[str, Any]:
+        key = resource_key.strip()
+        owner = self.resolve_agent_id(owner_agent_id) or owner_agent_id
+        with self._connect() as conn:
+            existing = conn.execute("SELECT * FROM locks WHERE resource_key = ?", (key,)).fetchone()
+            if not existing:
+                return {"released": False, "status": "not_locked", "resource_key": key}
+            if existing["owner_agent_id"] != owner and not force:
+                return {
+                    "released": False,
+                    "status": "not_owner",
+                    "resource_key": key,
+                    "held_by": existing["owner_agent_id"],
+                }
+            conn.execute("DELETE FROM locks WHERE resource_key = ?", (key,))
+            self._emit_event(
+                conn,
+                "lock.released",
+                {"resource_key": key, "released_by": owner},
+                topic="resource.freed",
+                priority="normal",
+            )
+            return {"released": True, "status": "released", "resource_key": key}
+
+    def list_locks(self) -> list[dict[str, Any]]:
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
+            rows = conn.execute("SELECT * FROM locks ORDER BY acquired_at DESC").fetchall()
+            out = []
+            for r in rows:
+                holder = conn.execute("SELECT alias, client_type FROM agents WHERE agent_id = ?", (r["owner_agent_id"],)).fetchone()
+                out.append(
+                    {
+                        "resource_key": r["resource_key"],
+                        "owner_agent_id": r["owner_agent_id"],
+                        "owner_alias": holder["alias"] if holder else r["owner_agent_id"],
+                        "purpose": r["purpose"],
+                        "acquired_at": r["acquired_at"],
+                        "expires_at": r["expires_at"],
+                        "metadata": _json_loads(r["metadata_json"], {}),
+                    }
+                )
+            return out
+
+    # ------------------------------------------------------------------
+    # Full-Text Search (FTS5) & Event Stream Cursor
+    # ------------------------------------------------------------------
+
+    def search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
+        q_fts = _safe_fts_query(query)
+        like_pat = f"%{query.strip()}%"
+        lim = max(1, min(limit, 100))
+        with self._connect() as conn:
+            msgs: list[dict[str, Any]] = []
+            if q_fts:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT m.*
+                        FROM messages_fts f
+                        JOIN messages m ON m.message_id = f.message_id
+                        WHERE messages_fts MATCH ?
+                        ORDER BY m.created_at DESC
+                        LIMIT ?
+                        """,
+                        (q_fts, lim),
+                    ).fetchall()
+                    msgs = [self._row_to_message(r) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            if not msgs:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE subject LIKE ? OR body LIKE ? OR topic LIKE ? OR channel_name LIKE ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (like_pat, like_pat, like_pat, like_pat, lim),
+                ).fetchall()
+                msgs = [self._row_to_message(r) for r in rows]
+
+            res_list: list[dict[str, Any]] = []
+            if q_fts:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT r.*
+                        FROM resources_fts f
+                        JOIN resources r ON r.resource_key = f.resource_key
+                        WHERE resources_fts MATCH ?
+                        ORDER BY r.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (q_fts, lim),
+                    ).fetchall()
+                    res_list = [self._row_to_resource(r) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            if not res_list:
+                rows = conn.execute(
+                    "SELECT * FROM resources WHERE title LIKE ? OR content LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                    (like_pat, like_pat, lim),
+                ).fetchall()
+                res_list = [self._row_to_resource(r) for r in rows]
+
+            tasks = [
+                self._row_to_task(r)
+                for r in conn.execute(
+                    "SELECT * FROM tasks WHERE title LIKE ? OR description LIKE ? OR result_summary LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                    (like_pat, like_pat, like_pat, lim),
+                ).fetchall()
+            ]
+            return {
+                "query": query,
+                "messages": msgs,
+                "resources": res_list,
+                "tasks": tasks,
+            }
+
+    def get_latest_event_seq(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM events").fetchone()
+            return int(row["m"] if row else 0)
+
+    def get_events_since(self, since_seq: int, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(since_seq), max(1, min(limit, 500))),
+            ).fetchall()
+            return [
+                {
+                    "seq": r["seq"],
+                    "event_type": r["event_type"],
+                    "target_agent_id": r["target_agent_id"],
+                    "channel_name": r["channel_name"],
+                    "topic": r["topic"],
+                    "priority": r["priority"],
+                    "payload": _json_loads(r["payload_json"], {}),
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def get_stats(self) -> dict[str, Any]:
+        now = utc_now()
+        with self._connect() as conn:
+            return {
+                "db_path": str(self.db_path),
+                "agents_total": conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0],
+                "agents_active": conn.execute("SELECT COUNT(*) FROM agents WHERE status IN ('active','standby','busy')").fetchone()[0],
+                "agents_standby": conn.execute("SELECT COUNT(*) FROM agents WHERE status = 'standby'").fetchone()[0],
+                "channels_total": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
+                "subscriptions_total": conn.execute("SELECT COUNT(*) FROM subscriptions WHERE enabled = 1").fetchone()[0],
+                "messages_total": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
+                "deliveries_pending": conn.execute("SELECT COUNT(*) FROM message_deliveries WHERE state = 'pending'").fetchone()[0],
+                "tasks_open": conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open','claimed','in_progress','blocked')").fetchone()[0],
+                "handoffs_pending": conn.execute("SELECT COUNT(*) FROM handoffs WHERE status = 'pending'").fetchone()[0],
+                "resources_total": conn.execute("SELECT COUNT(*) FROM resources WHERE expires_at = '' OR expires_at > ?", (now,)).fetchone()[0],
+                "locks_active": conn.execute("SELECT COUNT(*) FROM locks WHERE expires_at > ?", (now,)).fetchone()[0],
+                "git_boards_total": conn.execute("SELECT COUNT(*) FROM git_boards").fetchone()[0],
+                "latest_event_seq": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0],
+            }
+
+    # ------------------------------------------------------------------
+    # Git-Backed Sync Boards (Cross-Machine & Whole-Team Federation)
+    # ------------------------------------------------------------------
+
+    def _row_to_git_board(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "board_name": row["board_name"],
+            "repo_path": row["repo_path"],
+            "remote_url": row["remote_url"],
+            "branch": row["branch"],
+            "visibility": row["visibility"],
+            "channels": _json_loads(row["channels_json"], []),
+            "auto_sync_seconds": row["auto_sync_seconds"],
+            "push_on_send": bool(row["push_on_send"]),
+            "last_sync_at": row["last_sync_at"],
+            "last_commit": row["last_commit"],
+            "last_error": row["last_error"],
+            "created_at": row["created_at"],
+        }
+
+    def upsert_git_board(
+        self,
+        board_name: str,
+        repo_path: str,
+        *,
+        remote_url: str = "",
+        branch: str = "main",
+        visibility: str = "private",
+        channels: list[str] | None = None,
+        auto_sync_seconds: int = 0,
+        push_on_send: bool = False,
+    ) -> dict[str, Any]:
+        name = normalize_channel(board_name)
+        ch_list = [normalize_channel(c) if c.strip() != "*" else "*" for c in (channels or []) if c.strip()]
+        vis = visibility.strip().lower() if visibility.strip().lower() in ("private", "internal", "public") else "private"
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO git_boards (
+                    board_name, repo_path, remote_url, branch, visibility,
+                    channels_json, auto_sync_seconds, push_on_send, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(board_name) DO UPDATE SET
+                    repo_path = excluded.repo_path,
+                    remote_url = CASE WHEN excluded.remote_url != '' THEN excluded.remote_url ELSE git_boards.remote_url END,
+                    branch = excluded.branch,
+                    visibility = excluded.visibility,
+                    channels_json = excluded.channels_json,
+                    auto_sync_seconds = excluded.auto_sync_seconds,
+                    push_on_send = excluded.push_on_send
+                """,
+                (
+                    name,
+                    str(Path(repo_path).expanduser().resolve()),
+                    remote_url.strip(),
+                    branch.strip() or "main",
+                    vis,
+                    _json_dumps(ch_list),
+                    max(0, int(auto_sync_seconds or 0)),
+                    1 if push_on_send else 0,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM git_boards WHERE board_name = ?", (name,)).fetchone()
+            return self._row_to_git_board(row)
+
+    def get_git_board(self, board_name: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM git_boards WHERE board_name = ?", (normalize_channel(board_name),)).fetchone()
+            return self._row_to_git_board(row) if row else None
+
+    def list_git_boards(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM git_boards ORDER BY board_name ASC").fetchall()
+            return [self._row_to_git_board(r) for r in rows]
+
+    def remove_git_board(self, board_name: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM git_boards WHERE board_name = ?", (normalize_channel(board_name),))
+            return cur.rowcount > 0
+
+    def update_git_board_sync_state(self, board_name: str, *, last_commit: str = "", last_error: str = "") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE git_boards
+                SET last_sync_at = ?, last_commit = CASE WHEN ? != '' THEN ? ELSE last_commit END, last_error = ?
+                WHERE board_name = ?
+                """,
+                (utc_now(), last_commit, last_commit, last_error, normalize_channel(board_name)),
+            )
+
+    def has_message(self, message_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM messages WHERE message_id = ?", (message_id,)).fetchone() is not None
+
+    def list_messages_for_git_board(self, board_name: str, channels: list[str] | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        bname = normalize_channel(board_name)
+        ch_list = [normalize_channel(c) if c != "*" else "*" for c in (channels or [])]
+        with self._connect() as conn:
+            if "*" in ch_list:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE sync_board = ? OR scope IN ('channel', 'global') ORDER BY created_at ASC LIMIT ?",
+                    (bname, limit),
+                ).fetchall()
+            elif ch_list:
+                ph = ",".join("?" for _ in ch_list)
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE sync_board = ? OR (scope = 'channel' AND channel_name IN ({ph})) ORDER BY created_at ASC LIMIT ?",
+                    [bname, *ch_list, limit],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM messages WHERE sync_board = ? ORDER BY created_at ASC LIMIT ?",
+                    (bname, limit),
+                ).fetchall()
+            return [self._row_to_message(r) for r in rows]

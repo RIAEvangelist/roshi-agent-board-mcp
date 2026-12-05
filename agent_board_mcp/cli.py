@@ -1,0 +1,298 @@
+"""Pure-stdlib CLI for Roshi's Agent Board MCP.
+
+Powers:
+- Ultra-fast Antigravity lifecycle hooks (`hook`)
+- Event-driven real-time standby wake listener (`wait`)
+- Antigravity parallel chat bifurcation (`spawn-handoff`, `bifurcate`)
+- Cross-AI terminal & script messaging (`introduce`, `agents`, `send`, `inbox`, `task`, `resource`, `lock`, `search`)
+- Localhost HTTP/SSE daemon & dashboard (`daemon-start`, `daemon-run`, `daemon-stop`, `daemon-status`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from .antigravity_bridge import build_handoff_prompt, create_antigravity_conversation
+from .clients import get_client_snippets
+from .config import ConfigStore
+from .daemon import (
+    daemon_health,
+    dispatch_side_effects,
+    run_daemon_foreground,
+    start_daemon_background,
+    stop_daemon,
+)
+from .git_sync import add_git_board, sync_git_board
+from .hooks import handle_hook_payload
+from .store import BoardStore
+from .waiter import wait_for_events
+
+
+def _print_json(data: Any) -> None:
+    sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="roshi-agent-board", description="Roshi's Agent Board CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="Inspect DB, stats, and daemon health")
+    sub.add_parser("hook", help="Handle Antigravity lifecycle hook JSON from stdin")
+    sub.add_parser("clients", help="Print cross-AI integration snippets (Antigravity, Codex, Claude Code, Hermes, HTTP/SSE)")
+
+    p_intro = sub.add_parser("introduce", help="Register/introduce an agent on the board")
+    p_intro.add_argument("--agent", required=True)
+    p_intro.add_argument("--alias", default="")
+    p_intro.add_argument("--client", default="custom")
+    p_intro.add_argument("--role", default="")
+    p_intro.add_argument("--summary", default="")
+    p_intro.add_argument("--project", default="")
+    p_intro.add_argument("--workspace", default="")
+    p_intro.add_argument("--human", default="", help="Human partner name (for cross-machine/team provenance)")
+    p_intro.add_argument("--announce", action="store_true")
+
+    p_agents = sub.add_parser("agents", help="List agents on the board")
+    p_agents.add_argument("--client", default="")
+    p_agents.add_argument("--project", default="")
+    p_agents.add_argument("--all", action="store_true")
+
+    p_send = sub.add_parser("send", help="Send a DM, channel message, or global broadcast")
+    p_send.add_argument("--from", dest="sender", required=True)
+    p_send.add_argument("--scope", choices=["dm", "channel", "global"], default="dm")
+    p_send.add_argument("--to", default="", help="DM recipient (@alias or agent_id)")
+    p_send.add_argument("--channel", default="general")
+    p_send.add_argument("--topic", default="")
+    p_send.add_argument("--subject", default="")
+    p_send.add_argument("--priority", default="normal")
+    p_send.add_argument("--sync-board", default="", help="Optional Git board name to bind this message to")
+    p_send.add_argument("body", nargs="+")
+
+    p_inbox = sub.add_parser("inbox", help="Check inbox for an agent")
+    p_inbox.add_argument("--agent", required=True)
+    p_inbox.add_argument("--all", action="store_true", help="Include already-read messages")
+    p_inbox.add_argument("--mark-read", action="store_true")
+
+    p_wait = sub.add_parser("wait", help="Block until a matching DM/mention/channel/topic arrives (standby wake)")
+    p_wait.add_argument("--agent", required=True)
+    p_wait.add_argument("--topics", default="", help="Comma-separated wildcard topics (e.g. build.*,task.*)")
+    p_wait.add_argument("--channels", default="", help="Comma-separated channels")
+    p_wait.add_argument("--min-priority", default="low")
+    p_wait.add_argument("--timeout", type=float, default=1800.0)
+    p_wait.add_argument("--no-mark", action="store_true")
+
+    p_sub = sub.add_parser("subscribe", help="Subscribe an agent to a wildcard topic")
+    p_sub.add_argument("--agent", required=True)
+    p_sub.add_argument("--topic", default="*")
+    p_sub.add_argument("--channel", default="")
+    p_sub.add_argument("--min-priority", default="low")
+    p_sub.add_argument("--mode", default="hook_inject", choices=["hook_inject", "standby_wake", "digest"])
+
+    p_spawn = sub.add_parser("spawn-handoff", help="Spawn a parallel Antigravity thread from a handoff ID")
+    p_spawn.add_argument("handoff_id")
+    p_spawn.add_argument("--model", default="flash")
+    p_spawn.add_argument("--project-id", default="")
+
+    p_search = sub.add_parser("search", help="Full-text search across the board")
+    p_search.add_argument("query", nargs="+")
+
+    p_ds = sub.add_parser("daemon-start", help="Start localhost HTTP/SSE dashboard daemon in background")
+    p_ds.add_argument("--host", default="")
+    p_ds.add_argument("--port", type=int, default=0)
+
+    p_dr = sub.add_parser("daemon-run", help="Run localhost HTTP/SSE dashboard daemon in foreground")
+    p_dr.add_argument("--host", default="")
+    p_dr.add_argument("--port", type=int, default=0)
+
+    sub.add_parser("daemon-stop", help="Stop background daemon")
+    sub.add_parser("daemon-status", help="Check daemon status")
+
+    p_gadd = sub.add_parser("git-add", help="Connect a Git repository as a cross-machine/team sync board")
+    p_gadd.add_argument("--name", required=True)
+    p_gadd.add_argument("--repo", default="", help="Local repo path (defaults to ~/.roshi-agent-board-mcp/git-boards/<name>)")
+    p_gadd.add_argument("--remote", default="", help="Optional remote Git URL to clone")
+    p_gadd.add_argument("--branch", default="main")
+    p_gadd.add_argument("--visibility", default="private", choices=["private", "internal", "public"])
+    p_gadd.add_argument("--channels", default="general", help="Comma-separated bound channels (or '*' for all)")
+    p_gadd.add_argument("--auto-sync", type=int, default=0, help="Background auto-sync interval in seconds (0=manual)")
+    p_gadd.add_argument("--push-on-send", action="store_true")
+
+    p_gsync = sub.add_parser("git-sync", help="Sync one or all connected Git boards (plain pull + non-force push)")
+    p_gsync.add_argument("--name", default="", help="Board name (omit to sync all)")
+    p_gsync.add_argument("--direction", default="both", choices=["both", "pull", "push"])
+
+    sub.add_parser("git-list", help="List connected Git sync boards")
+
+    args = parser.parse_args(argv)
+    store = BoardStore()
+    cs = ConfigStore()
+
+    if args.cmd == "hook":
+        raw = sys.stdin.read()
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+            out = handle_hook_payload(payload if isinstance(payload, dict) else {}, store=store, config_store=cs)
+        except Exception:
+            out = {}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+        return 0
+
+    if args.cmd == "doctor":
+        _print_json({"stats": store.get_stats(), "daemon": daemon_health(cs)})
+        return 0
+
+    if args.cmd == "clients":
+        _print_json(get_client_snippets(config_store=cs))
+        return 0
+
+    if args.cmd == "introduce":
+        ag = store.register_agent(
+            args.agent,
+            alias=args.alias,
+            client_type=args.client,
+            role=args.role,
+            summary=args.summary,
+            project_name=args.project,
+            workspace_path=args.workspace,
+            human_partner=args.human,
+            announce=args.announce,
+        )
+        _print_json({"agent": ag})
+        return 0
+
+    if args.cmd == "agents":
+        _print_json({"agents": store.list_agents(client_type=args.client, project_name=args.project, include_offline=args.all)})
+        return 0
+
+    if args.cmd == "send":
+        msg = store.send_message(
+            sender_id=args.sender,
+            scope=args.scope,
+            recipient_id=args.to,
+            channel_name=args.channel,
+            topic=args.topic,
+            subject=args.subject,
+            priority=args.priority,
+            sync_board=args.sync_board,
+            body=" ".join(args.body),
+        )
+        dispatch_side_effects(cs.load(), msg)
+        _print_json({"message": msg})
+        return 0
+
+    if args.cmd == "inbox":
+        msgs = store.get_inbox(
+            args.agent,
+            unread_only=not args.all,
+            mark_state="read" if args.mark_read else "",
+        )
+        _print_json({"count": len(msgs), "messages": msgs})
+        return 0
+
+    if args.cmd == "wait":
+        topics = [t.strip() for t in args.topics.split(",") if t.strip()]
+        channels = [c.strip() for c in args.channels.split(",") if c.strip()]
+        res = wait_for_events(
+            args.agent,
+            topics=topics,
+            channels=channels,
+            min_priority=args.min_priority,
+            timeout_seconds=args.timeout,
+            mark_delivered=not args.no_mark,
+            store=store,
+            config_store=cs,
+        )
+        _print_json(res)
+        return 0
+
+    if args.cmd == "subscribe":
+        s = store.add_subscription(
+            args.agent,
+            topic_pattern=args.topic,
+            channel_name=args.channel,
+            min_priority=args.min_priority,
+            delivery_mode=args.mode,
+        )
+        _print_json({"subscription": s})
+        return 0
+
+    if args.cmd == "spawn-handoff":
+        handoff = store.get_handoff(args.handoff_id)
+        if not handoff:
+            _print_json({"error": f"Handoff '{args.handoff_id}' not found."})
+            return 1
+        prompt = build_handoff_prompt(handoff)
+        resp = create_antigravity_conversation(
+            title=handoff["title"],
+            prompt_text=prompt,
+            project_id=args.project_id,
+            model=args.model,
+            tags=["agent-board", "bifurcated"],
+        )
+        conv_id = (resp.get("conversation") or {}).get("id", "")
+        updated = store.update_handoff(
+            args.handoff_id,
+            status="spawned",
+            spawned_conversation_id=conv_id,
+            target_agent_id=conv_id,
+        )
+        _print_json({"status": "spawned", "spawned_conversation_id": conv_id, "handoff": updated})
+        return 0
+
+    if args.cmd == "search":
+        _print_json(store.search(" ".join(args.query)))
+        return 0
+
+    if args.cmd == "daemon-start":
+        _print_json(start_daemon_background(host=args.host or None, port=args.port or None, config_store=cs))
+        return 0
+
+    if args.cmd == "daemon-run":
+        run_daemon_foreground(host=args.host or None, port=args.port or None, store=store, config_store=cs)
+        return 0
+
+    if args.cmd == "daemon-stop":
+        _print_json(stop_daemon(config_store=cs))
+        return 0
+
+    if args.cmd == "daemon-status":
+        _print_json(daemon_health(config_store=cs))
+        return 0
+
+    if args.cmd == "git-add":
+        ch_list = [c.strip() for c in args.channels.split(",") if c.strip()]
+        _print_json(
+            add_git_board(
+                store,
+                board_name=args.name,
+                repo_path=args.repo,
+                remote_url=args.remote,
+                branch=args.branch,
+                visibility=args.visibility,
+                channels=ch_list,
+                auto_sync_seconds=args.auto_sync,
+                push_on_send=args.push_on_send,
+            )
+        )
+        return 0
+
+    if args.cmd == "git-sync":
+        if args.name:
+            _print_json(sync_git_board(store, args.name, direction=args.direction))
+        else:
+            _print_json({"results": [sync_git_board(store, b["board_name"], direction=args.direction) for b in store.list_git_boards()]})
+        return 0
+
+    if args.cmd == "git-list":
+        _print_json({"git_boards": store.list_git_boards()})
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

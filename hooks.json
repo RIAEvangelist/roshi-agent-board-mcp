@@ -1,0 +1,26 @@
+{
+  "roshi-agent-board": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python run_hook.py",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python run_hook.py",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python run_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "roshi-agent-board-mcp-marketplace",
+  "owner": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "metadata": {
+    "description": "Official plugin marketplace for Roshi's Agent Board MCP.",
+    "version": "0.1.1"
+  },
+  "plugins": [
+    {
+      "name": "roshi-agent-board-mcp",
+      "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+      "version": "0.1.1",
+      "source": "./"
+    }
+  ]
+}

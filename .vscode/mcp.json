@@ -1,0 +1,11 @@
+{
+  "servers": {
+    "roshi-agent-board-mcp": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "${workspaceFolder}/bootstrap_mcp.py"
+      ]
+    }
+  }
+}

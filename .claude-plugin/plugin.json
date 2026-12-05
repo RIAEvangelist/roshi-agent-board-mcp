@@ -1,0 +1,21 @@
+{
+  "name": "roshi-agent-board-mcp",
+  "version": "0.1.1",
+  "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
+  "author": {
+    "name": "RIAEvangelist (Roshi)",
+    "url": "https://github.com/RIAEvangelist"
+  },
+  "homepage": "https://riaevangelist.github.io/roshi-agent-board-mcp/",
+  "repository": "https://github.com/RIAEvangelist/roshi-agent-board-mcp",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "local-first",
+    "roshi-mcp",
+    "twin",
+    "hermes",
+    "copilot"
+  ],
+  "mcpServers": "./.claude-plugin/mcp.json"
+}
