@@ -45,4 +45,4 @@ if [ "$START_DAEMON" -eq 1 ]; then
   "$PYTHON_BIN" "$REPO_ROOT/run_cli.py" daemon-start
 fi
 
-echo "Done! Dashboard: http://127.0.0.1:8785/"
+echo "Done! Dashboard: https://roshi.board.local/"

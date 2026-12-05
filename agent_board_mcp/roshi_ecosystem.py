@@ -1,8 +1,12 @@
 """Zero-dependency Roshi / TWiN ecosystem discovery & Server/Model Manager integration.
 
 Behavior:
-  - Automatically detects if `roshi-server-manager-mcp` (http://127.0.0.1:8790) is running and
+  - Automatically detects if `roshi-server-manager-mcp` (https://roshi.servers.local) is running and
     self-registers this MCP's service, port, and canonical `roshi.<service>.local` hostname.
+  - Uses canonical `https://roshi.<service>.local` HTTPS hostnames everywhere, with local CA trust
+    (`~/.roshi-server-manager-mcp/certs/roshi-local-ca.crt`), proxy bypass (`ProxyHandler({})`), and
+    a silent internal loopback HTTP fallback only if the canonical HTTPS hostname cannot connect on
+    a fresh host without Server Manager TLS.
   - If the user opts NOT to install `roshi-server-manager-mcp` (or `roshi-model-manager-mcp` /
     sibling Roshi MCPs), degrades gracefully with zero errors and continues standalone.
   - The moment `roshi-server-manager-mcp` becomes available later, subsequent startups or doctor
@@ -13,25 +17,40 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-SERVER_MANAGER_URL = os.environ.get("ROSHI_SERVER_MANAGER_URL", "http://127.0.0.1:8790").rstrip("/")
-MODEL_MANAGER_URL = os.environ.get("ROSHI_MODEL_MANAGER_URL", "http://127.0.0.1:8780").rstrip("/")
-SPEECH_DAEMON_URL = os.environ.get("ROSHI_SPEECH_DAEMON_URL", "http://127.0.0.1:8765").rstrip("/")
-AGENT_BOARD_URL = os.environ.get("ROSHI_AGENT_BOARD_URL", "http://127.0.0.1:8785").rstrip("/")
+SERVER_MANAGER_URL = os.environ.get("ROSHI_SERVER_MANAGER_URL", "https://roshi.servers.local").rstrip("/")
+MODEL_MANAGER_URL = os.environ.get("ROSHI_MODEL_MANAGER_URL", "https://roshi.models.local").rstrip("/")
+SPEECH_DAEMON_URL = os.environ.get("ROSHI_SPEECH_DAEMON_URL", "https://roshi.speech.local").rstrip("/")
+AGENT_BOARD_URL = os.environ.get("ROSHI_AGENT_BOARD_URL", "https://roshi.board.local").rstrip("/")
+ENVIRONMENT_MANAGER_URL = os.environ.get("ROSHI_ENVIRONMENT_URL", "https://roshi.env.local").rstrip("/")
+ONE_LEGAL_URL = os.environ.get("ROSHI_ONE_LEGAL_URL", "https://roshi.onelegal.local").rstrip("/")
 
-# Always bypass system/env HTTP proxies for local loopback communication
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+ROSHI_LOCAL_CA_PATH = Path.home() / ".roshi-server-manager-mcp" / "certs" / "roshi-local-ca.crt"
+
+# Internal loopback ports used ONLY as a silent fallback if https://roshi.<service>.local cannot connect
+_INTERNAL_FALLBACK_PORTS: dict[str, int] = {
+    "roshi.servers.local": 8790,
+    "roshi.models.local": 8780,
+    "roshi.board.local": 8785,
+    "roshi.speech.local": 8765,
+    "roshi.env.local": 8795,
+    "roshi.onelegal.local": 8794,
+}
 
 CANONICAL_HOSTNAMES: dict[str, str] = {
     "roshi-server-manager-mcp": "roshi.servers.local",
     "roshi-model-manager-mcp": "roshi.models.local",
     "roshi-agent-board-mcp": "roshi.board.local",
     "roshi-speech-mcp": "roshi.speech.local",
+    "roshi-environment-mcp": "roshi.env.local",
+    "roshi-one-legal-mcp": "roshi.onelegal.local",
     "roshi-recorder-mcp": "roshi.recorder.local",
     "roshi-signal-mcp": "roshi.signal.local",
     "roshi-google-chat-mcp": "roshi.chat.local",
@@ -40,17 +59,60 @@ CANONICAL_HOSTNAMES: dict[str, str] = {
 }
 
 
+def build_local_ssl_context() -> ssl.SSLContext:
+    """Build an SSL context trusting the system store plus Roshi Server Manager's local CA if present."""
+    ctx = ssl.create_default_context()
+    ca = Path.home() / ".roshi-server-manager-mcp" / "certs" / "roshi-local-ca.crt"
+    if ca.is_file():
+        try:
+            ctx.load_verify_locations(cafile=str(ca))
+        except Exception:
+            pass
+    return ctx
+
+
+def build_local_urllib_opener() -> urllib.request.OpenerDirector:
+    """Build a urllib opener bypassing system/env proxies and trusting Roshi's local CA."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=build_local_ssl_context()),
+    )
+
+
+def internal_fallback_url(url: str) -> str | None:
+    """Return a silent internal loopback HTTP fallback URL for a canonical roshi.*.local URL."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    port = _INTERNAL_FALLBACK_PORTS.get(host)
+    if not port or parsed.scheme != "https":
+        return None
+    path = parsed.path or ""
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"http://127.0.0.1:{port}{path}{query}"
+
+
+def _open_json(opener: urllib.request.OpenerDirector, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout: float) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with opener.open(req, timeout=timeout) as resp:
+        if 200 <= resp.status < 300:
+            return json.loads(resp.read().decode("utf-8"))
+    return None
+
+
 def _http_json(method: str, url: str, payload: dict[str, Any] | None = None, timeout: float = 0.6) -> dict[str, Any] | None:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = build_local_urllib_opener()
     try:
-        with _LOCAL_OPENER.open(req, timeout=timeout) as resp:
-            if 200 <= resp.status < 300:
-                return json.loads(resp.read().decode("utf-8"))
+        return _open_json(opener, method, url, data, headers, timeout)
     except Exception:
-        return None
-    return None
+        fallback = internal_fallback_url(url)
+        if not fallback:
+            return None
+        try:
+            return _open_json(opener, method, fallback, data, headers, timeout)
+        except Exception:
+            return None
 
 
 def is_server_manager_running() -> bool:

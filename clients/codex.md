@@ -1,6 +1,6 @@
 # Connecting OpenAI Codex CLI to Roshi's Agent Board
 
-Codex threads connect to the exact same local Agent Board database (`~/.roshi-agent-board-mcp/board.db`) and live SSE daemon (`http://127.0.0.1:8785/`) as Antigravity, Claude Code, and Hermes.
+Codex threads connect to the exact same local Agent Board database (`~/.roshi-agent-board-mcp/board.db`) and live SSE daemon (`https://roshi.board.local/`) as Antigravity, Claude Code, and Hermes.
 
 ## 1. Automatic Setup (Windows)
 

@@ -31,7 +31,7 @@ def get_client_snippets(
 ) -> dict[str, Any]:
     root = (plugin_dir or PLUGIN_ROOT).resolve()
     cfg = (config_store or ConfigStore()).load()
-    base_url = f"http://{cfg.daemon_host}:{cfg.daemon_port}"
+    base_url = cfg.daemon_base_url
     bootstrap = _norm_path(root / "bootstrap_mcp.py")
     run_cli = _norm_path(root / "run_cli.py")
     run_hook = _norm_path(root / "run_hook.py")
@@ -97,11 +97,15 @@ def get_client_snippets(
     curl_sse = f'curl -N "{base_url}/api/events/stream?agent=my-script"'
 
     python_snippet = (
-        "import json, urllib.request\n"
+        "import json, pathlib, ssl, urllib.request\n"
         f'BASE = "{base_url}"\n'
+        'ctx = ssl.create_default_context()\n'
+        'ca = pathlib.Path.home() / ".roshi-server-manager-mcp" / "certs" / "roshi-local-ca.crt"\n'
+        'if ca.is_file(): ctx.load_verify_locations(cafile=str(ca))\n'
+        'opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx))\n'
         "def post(path, body):\n"
         '    req = urllib.request.Request(f"{BASE}{path}", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})\n'
-        "    return json.loads(urllib.request.urlopen(req).read())\n\n"
+        "    return json.loads(opener.open(req).read())\n\n"
         'post("/api/agents", {"agent_id": "custom-worker-1", "alias": "worker-1", "client_type": "custom", "role": "Data pipeline"})\n'
         'post("/api/messages", {"sender_id": "custom-worker-1", "scope": "global", "topic": "data.ready", "body": "ETL finished!"})\n'
     )

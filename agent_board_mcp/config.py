@@ -16,6 +16,9 @@ from typing import Any
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8785
+CANONICAL_DAEMON_HOSTNAME = "roshi.board.local"
+CANONICAL_DAEMON_URL = f"https://{CANONICAL_DAEMON_HOSTNAME}"
+CANONICAL_SPEECH_URL = "https://roshi.speech.local"
 
 
 def get_state_dir() -> Path:
@@ -63,9 +66,34 @@ class BoardSettings:
     hook_inject_limit: int = 10
     default_wake_policy: str = "wake_standby"
     speech_alert_enabled: bool = False
-    speech_daemon_url: str = "http://127.0.0.1:8765"
+    speech_daemon_url: str = CANONICAL_SPEECH_URL
     speech_alert_min_priority: str = "urgent"
     default_channels: list[str] = field(default_factory=lambda: ["general", "announcements"])
+
+    @property
+    def daemon_base_url(self) -> str:
+        env_url = os.environ.get("ROSHI_AGENT_BOARD_URL", "").strip().rstrip("/")
+        if env_url:
+            return env_url
+        if self.daemon_host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::", ""):
+            return CANONICAL_DAEMON_URL
+        return f"http://{self.daemon_host}:{self.daemon_port}"
+
+    @property
+    def daemon_internal_url(self) -> str:
+        """Internal loopback bind URL used only as a silent fallback if canonical HTTPS cannot connect."""
+        host = "127.0.0.1" if self.daemon_host in ("0.0.0.0", "::", "") else self.daemon_host
+        return f"http://{host}:{self.daemon_port}"
+
+    def candidate_daemon_urls(self) -> list[str]:
+        """Return ordered daemon URLs: canonical HTTPS first (default port), then silent internal fallback."""
+        urls: list[str] = []
+        if self.daemon_port in (DEFAULT_PORT, 0):
+            urls.append(self.daemon_base_url)
+        internal = self.daemon_internal_url
+        if self.daemon_port > 0 and internal not in urls:
+            urls.append(internal)
+        return urls
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -73,6 +101,9 @@ class BoardSettings:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BoardSettings":
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        raw_speech = str(valid.get("speech_daemon_url") or "").strip().rstrip("/")
+        if raw_speech in (f"http://127.0.0.1:{8765}", f"http://localhost:{8765}"):
+            valid["speech_daemon_url"] = CANONICAL_SPEECH_URL
         return cls(**valid)
 
 

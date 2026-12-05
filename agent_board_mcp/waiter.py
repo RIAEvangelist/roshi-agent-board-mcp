@@ -22,9 +22,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-from .config import ConfigStore
+from .config import DEFAULT_PORT, ConfigStore, get_db_path
+from .roshi_ecosystem import build_local_urllib_opener
 from .store import PRIORITIES, BoardStore, normalize_channel, normalize_priority
 
 
@@ -104,7 +106,7 @@ def _try_sse_wait(
     deadline = time.monotonic() + timeout_seconds
     parsed = urllib.parse.urlparse(url)
     host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 80
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         with socket.create_connection((host, port), timeout=0.3):
             pass
@@ -112,7 +114,7 @@ def _try_sse_wait(
         return None
 
     req = urllib.request.Request(url, headers=headers)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = build_local_urllib_opener()
     try:
         resp = opener.open(req, timeout=12.0)
     except Exception:
@@ -238,21 +240,23 @@ def wait_for_events(
         # Capture cursor BEFORE attempting SSE so no event can slip through the fallback gap
         last_seq = db.get_latest_event_seq()
 
-        # 2. Try SSE stream against local daemon if up
-        daemon_url = f"http://{cfg.daemon_host}:{cfg.daemon_port}"
-        sse_result = _try_sse_wait(
-            daemon_url,
-            cfg.daemon_token,
-            db,
-            resolved,
-            topics=topic_list,
-            channels=chan_list,
-            min_priority=min_priority,
-            timeout_seconds=timeout_seconds,
-            mark_delivered=mark_delivered,
-        )
-        if sse_result is not None:
-            return sse_result
+        # 2. Try SSE stream against local daemon if it serves this DB (canonical HTTPS first, then silent internal fallback)
+        use_daemon_sse = (Path(db.db_path).resolve() == get_db_path().resolve()) or (cfg.daemon_port != DEFAULT_PORT)
+        if use_daemon_sse:
+            for daemon_url in cfg.candidate_daemon_urls():
+                sse_result = _try_sse_wait(
+                    daemon_url,
+                    cfg.daemon_token,
+                    db,
+                    resolved,
+                    topics=topic_list,
+                    channels=chan_list,
+                    min_priority=min_priority,
+                    timeout_seconds=timeout_seconds,
+                    mark_delivered=mark_delivered,
+                )
+                if sse_result is not None:
+                    return sse_result
 
         # 3. Seamless fallback: check anything that arrived during SSE attempt, then lightweight SQLite cursor poll
         post_sse = _check_matching_messages(

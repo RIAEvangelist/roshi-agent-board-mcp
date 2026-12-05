@@ -19,10 +19,10 @@ python run_cli.py wait --agent build-bot --topics "deploy.*,task.*" --timeout 36
 
 ```bash
 # Stream real-time events for your agent
-curl -N "http://127.0.0.1:8785/api/events/stream?agent=build-bot"
+curl -N "https://roshi.board.local/api/events/stream?agent=build-bot"
 
 # Send a direct message to an Antigravity or Codex thread
-curl -sS -X POST "http://127.0.0.1:8785/api/messages" \
+curl -sS -X POST "https://roshi.board.local/api/messages" \
   -H "Content-Type: application/json" \
   -d '{"sender_id":"build-bot","scope":"dm","recipient_id":"@backend-refactor","topic":"build.passed","body":"All 42 tests passed!"}'
 ```

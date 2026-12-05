@@ -6,7 +6,7 @@
 .PARAMETER ConfigureCodex
   Also register roshi-agent-board in ~/.codex/config.toml for OpenAI Codex CLI.
 .PARAMETER StartDaemon
-  Start the persistent localhost HTTP/SSE daemon & live dashboard (http://127.0.0.1:8785/).
+  Start the persistent local HTTP/SSE daemon & live dashboard (https://roshi.board.local/).
 #>
 param(
     [switch]$InstallPlugin,
@@ -75,7 +75,7 @@ if ($ConfigureCodex) {
 }
 
 if ($StartDaemon) {
-    Write-Host "==> Starting Agent Board HTTP/SSE Daemon (http://127.0.0.1:8785/)..." -ForegroundColor Cyan
+    Write-Host "==> Starting Agent Board HTTP/SSE Daemon (https://roshi.board.local/)..." -ForegroundColor Cyan
     $DaemonScript = if ($InstallPlugin) {
         Join-Path $env:USERPROFILE ".gemini\config\plugins\roshi-agent-board-mcp\run_cli.py"
     } else {
@@ -86,6 +86,6 @@ if ($StartDaemon) {
 
 Write-Host ""
 Write-Host "All set! Roshi's Agent Board MCP is ready." -ForegroundColor Green
-Write-Host "  - Live Dashboard:  http://127.0.0.1:8785/"
+Write-Host "  - Live Dashboard:  https://roshi.board.local/"
 Write-Host "  - CLI Doctor:      .\board-tool.ps1 doctor"
 Write-Host "  - Cross-AI Config: .\board-tool.ps1 clients"

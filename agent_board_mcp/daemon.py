@@ -25,19 +25,17 @@ from . import __version__
 from .clients import get_client_snippets
 from .config import BoardSettings, ConfigStore, get_daemon_state_path
 from .git_sync import add_git_board, sync_git_board
+from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
 from .store import PRIORITIES, BoardStore, normalize_priority
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 
-_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def _urlopen_local(req: str | urllib.request.Request, timeout: float = 3.0) -> Any:
     url = req if isinstance(req, str) else req.full_url
-    host = urllib.parse.urlparse(url).hostname or ""
-    if host in ("127.0.0.1", "localhost", "::1"):
-        return _LOCAL_OPENER.open(req, timeout=timeout)
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1") or host.endswith(".local") or host.endswith(".localhost"):
+        return build_local_urllib_opener().open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 
 
@@ -46,16 +44,19 @@ def _dispatch_webhook_async(url: str, payload: dict[str, Any]) -> None:
         return
 
     def _worker() -> None:
+        raw_body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": f"roshi-agent-board-mcp/{__version__}"}
         try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "User-Agent": f"roshi-agent-board-mcp/{__version__}"},
-            )
+            req = urllib.request.Request(url, data=raw_body, method="POST", headers=headers)
             _urlopen_local(req, timeout=3.0).read()
         except Exception:
-            pass
+            fallback = internal_fallback_url(url)
+            if fallback:
+                try:
+                    req2 = urllib.request.Request(fallback, data=raw_body, method="POST", headers=headers)
+                    _urlopen_local(req2, timeout=3.0).read()
+                except Exception:
+                    pass
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -94,7 +95,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Roshi's Agent Board — Live Cross-AI Hub</title>
-<link rel="icon" type="image/png" href="/assets/logo.png?v=3" />
+<link rel="icon" type="image/png" href="/assets/logo.png?v=5" />
 <style>
   :root {
     --bg: #08101c;
@@ -232,7 +233,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="brand">
-    <img src="/assets/logo.png?v=3" alt="Roshi's Agent Board" />
+    <img src="/assets/logo.png?v=5" alt="Roshi's Agent Board" />
     <span class="dot" id="sse-dot"></span>
     <span>Roshi's Agent Board</span>
     <span class="pill gold">100% Local Cross-AI Bus</span>
@@ -241,7 +242,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </header>
 
 <div class="hero-wrap">
-  <img src="/assets/roshi-agent-board-mcp-header.png?v=4" alt="Roshi's Agent Board MCP" class="hero-banner" />
+  <img src="/assets/roshi-agent-board-mcp-header.png?v=5" alt="Roshi's Agent Board MCP" class="hero-banner" />
 </div>
 
 <section class="stats" id="stats-bar"></section>
@@ -739,12 +740,14 @@ def _make_handler(store: BoardStore, config_store: ConfigStore) -> type[BaseHTTP
                 self._send_json({"error": "Asset not found"}, HTTPStatus.NOT_FOUND)
                 return
 
-            if path == "/api/health":
+            if path in ("/api/health", "/health"):
+                cfg_now = config_store.load()
                 self._send_json(
                     {
                         "status": "ok",
                         "version": __version__,
                         "pid": os.getpid(),
+                        "dashboard_url": f"{cfg_now.daemon_base_url}/",
                         "stats": store.get_stats(),
                     }
                 )
@@ -1125,7 +1128,7 @@ def run_daemon_foreground(
     threading.Thread(target=_auto_sync_loop, daemon=True).start()
     state_path = get_daemon_state_path()
     state_path.write_text(
-        json.dumps({"pid": os.getpid(), "host": h, "port": server.server_address[1], "url": f"http://{h}:{server.server_address[1]}/"}),
+        json.dumps({"pid": os.getpid(), "host": h, "port": server.server_address[1], "url": f"{cfg.daemon_base_url}/"}),
         encoding="utf-8",
     )
     try:
@@ -1143,20 +1146,22 @@ def run_daemon_foreground(
 
 def daemon_health(config_store: ConfigStore | None = None) -> dict[str, Any]:
     cfg = (config_store or ConfigStore()).load()
-    url = f"http://{cfg.daemon_host}:{cfg.daemon_port}/api/health"
-    try:
-        with _urlopen_local(url, timeout=1.5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            data["running"] = True
-            data["dashboard_url"] = f"http://{cfg.daemon_host}:{cfg.daemon_port}/"
-            return data
-    except Exception:
-        return {
-            "running": False,
-            "dashboard_url": f"http://{cfg.daemon_host}:{cfg.daemon_port}/",
-            "host": cfg.daemon_host,
-            "port": cfg.daemon_port,
-        }
+    canonical_dash = f"{cfg.daemon_base_url}/"
+    for base in cfg.candidate_daemon_urls():
+        try:
+            with _urlopen_local(f"{base}/api/health", timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                data["running"] = True
+                data["dashboard_url"] = canonical_dash
+                return data
+        except Exception:
+            continue
+    return {
+        "running": False,
+        "dashboard_url": canonical_dash,
+        "host": cfg.daemon_host,
+        "port": cfg.daemon_port,
+    }
 
 
 def start_daemon_background(
@@ -1205,12 +1210,12 @@ def start_daemon_background(
                     bind_host=cfg.daemon_host,
                     category="mcp",
                     avatar_preset="mcp-bridge",
-                    health_url=f"http://{cfg.daemon_host}:{cfg.daemon_port}/health",
+                    health_url=f"{cfg.daemon_base_url}/api/health",
                 )
             except Exception:
                 pass
             return {"status": "started", "spawned_pid": proc.pid, **h}
-    return {"status": "starting", "spawned_pid": proc.pid, "dashboard_url": f"http://{cfg.daemon_host}:{cfg.daemon_port}/"}
+    return {"status": "starting", "spawned_pid": proc.pid, "dashboard_url": f"{cfg.daemon_base_url}/"}
 
 
 def stop_daemon(config_store: ConfigStore | None = None) -> dict[str, Any]:

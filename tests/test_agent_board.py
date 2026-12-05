@@ -331,15 +331,50 @@ class AgentBoardTests(unittest.TestCase):
                 sent = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(sent["message"]["topic"], "ping.test")
 
-            # Overview & snippets endpoints
+            # Overview, health & snippets endpoints
+            with opener.open(f"{base}/api/health", timeout=3) as r:
+                health = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(health["dashboard_url"], "https://roshi.board.local/")
+
             with opener.open(f"{base}/api/overview", timeout=3) as r:
                 ov = json.loads(r.read().decode("utf-8"))
                 self.assertGreaterEqual(ov["stats"]["messages_total"], 1)
 
             snippets = get_client_snippets(config_store=self.cfg_store)
+            self.assertEqual(snippets["dashboard_url"], "https://roshi.board.local/")
+            self.assertEqual(snippets["api_base_url"], "https://roshi.board.local/api")
+            self.assertEqual(snippets["sse_stream_url"], "https://roshi.board.local/api/events/stream")
+            self.assertIn("https://roshi.board.local", snippets["clients"]["http_sse_and_scripts"]["curl_send"])
             self.assertIn("codex", snippets["clients"])
             self.assertIn("claude_code", snippets["clients"])
             self.assertIn("hermes", snippets["clients"])
+
+            # Verify canonical ecosystem defaults & local CA helper
+            from agent_board_mcp.config import BoardSettings
+            from agent_board_mcp.roshi_ecosystem import (
+                AGENT_BOARD_URL,
+                ENVIRONMENT_MANAGER_URL,
+                MODEL_MANAGER_URL,
+                ONE_LEGAL_URL,
+                SERVER_MANAGER_URL,
+                SPEECH_DAEMON_URL,
+                build_local_ssl_context,
+                internal_fallback_url,
+            )
+
+            default_cfg = BoardSettings()
+            self.assertEqual(default_cfg.daemon_base_url, "https://roshi.board.local")
+            self.assertEqual(default_cfg.speech_daemon_url, "https://roshi.speech.local")
+            self.assertEqual(SERVER_MANAGER_URL, "https://roshi.servers.local")
+            self.assertEqual(MODEL_MANAGER_URL, "https://roshi.models.local")
+            self.assertEqual(AGENT_BOARD_URL, "https://roshi.board.local")
+            self.assertEqual(SPEECH_DAEMON_URL, "https://roshi.speech.local")
+            self.assertEqual(ENVIRONMENT_MANAGER_URL, "https://roshi.env.local")
+            self.assertEqual(ONE_LEGAL_URL, "https://roshi.onelegal.local")
+            fb = internal_fallback_url("https://roshi.board.local/api/health")
+            self.assertIsNotNone(fb)
+            self.assertTrue(fb.endswith(":8785/api/health"))
+            self.assertIsNotNone(build_local_ssl_context())
         finally:
             server.shutdown()
             server.server_close()

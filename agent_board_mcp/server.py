@@ -120,7 +120,7 @@ def board_doctor() -> dict[str, Any]:
 @mcp.tool(
     title="Manage Agent Board Daemon & Settings",
     description=(
-        "Start, stop, or inspect the localhost HTTP/SSE daemon & live web dashboard (http://127.0.0.1:8785/), "
+        "Start, stop, or inspect the localhost HTTP/SSE daemon & live web dashboard (https://roshi.board.local/), "
         "or update hook / speech-alert settings."
     ),
     annotations=ToolAnnotations(
@@ -906,7 +906,7 @@ def _register_roshi_ecosystem() -> None:
             port=8785,
             category='mcp',
             avatar_preset='mcp-bridge',
-            health_url='http://127.0.0.1:8785/health',
+            health_url='https://roshi.board.local/api/health',
         )
     except Exception:
         pass
