@@ -36,6 +36,7 @@ from .daemon import (
 )
 from .git_sync import add_git_board, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
+from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
 from .store import BoardStore
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +100,7 @@ def board_doctor() -> dict[str, Any]:
         "db_path": str(get_db_path()),
         "stats": store.get_stats(),
         "daemon": health,
+        "hosting": get_hosting_info(state_dir=get_state_dir(), config_store=ConfigStore()),
         "antigravity_bridge_available": is_conversation_service_available(),
         "antigravity_conversation_id": get_antigravity_env()["conversation_id"],
         "hooks": {
@@ -164,6 +166,76 @@ def manage_daemon(
         h = daemon_health(config_store)
         return {"dashboard_url": h["dashboard_url"], "running": h["running"]}
     return daemon_health(config_store)
+
+
+@mcp.tool(
+    title="Manage Local-Only / Intranet (LAN) Hosting",
+    description=(
+        "Manage Local-Only vs Intranet (LAN) hosting for Roshi's Agent Board daemon (https://roshi.board.local/). "
+        "Actions: status, enable_intranet, disable_intranet, rotate_token, start, stop. "
+        "Defaults strictly to local_only (127.0.0.1). Enabling intranet binds 0.0.0.0 with mandatory Bearer auth, "
+        "notifies roshi-server-manager-mcp when running, and restarts the daemon cleanly if already running. "
+        "Never returns raw Bearer tokens."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Hosting",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_hosting(
+    action: str = "status",
+    require_auth: bool = True,
+) -> dict[str, Any]:
+    cs = ConfigStore()
+    state_dir = cs.path.parent
+    act = (action or "status").strip().lower().replace("-", "_")
+    if act == "status":
+        health = daemon_health(cs)
+        info = get_hosting_info(state_dir=state_dir, config_store=cs)
+        info["daemon_running"] = bool(health.get("running"))
+        return info
+    if act in ("enable_intranet", "disable_intranet"):
+        target_mode = "intranet" if act == "enable_intranet" else "local_only"
+        was_running = bool(daemon_health(cs).get("running"))
+        info = set_hosting_mode(
+            mode=target_mode,
+            require_auth=require_auth,
+            rotate_token=False,
+            state_dir=state_dir,
+            config_store=cs,
+        )
+        restarted = False
+        if was_running:
+            stop_daemon(config_store=cs)
+            start_daemon_background(config_store=cs)
+            restarted = True
+        info["daemon_running"] = was_running
+        info["daemon_restarted"] = restarted
+        return info
+    if act == "rotate_token":
+        info = set_hosting_mode(
+            mode=None,
+            require_auth=require_auth,
+            rotate_token=True,
+            state_dir=state_dir,
+            config_store=cs,
+        )
+        info["token_rotated"] = True
+        return info
+    if act == "start":
+        res = start_daemon_background(config_store=cs)
+        info = get_hosting_info(state_dir=state_dir, config_store=cs)
+        info["daemon"] = res
+        return info
+    if act == "stop":
+        res = stop_daemon(config_store=cs)
+        info = get_hosting_info(state_dir=state_dir, config_store=cs)
+        info["daemon"] = res
+        return info
+    return {"status": "error", "error": f"Unknown hosting action '{action}'."}
 
 
 # ----------------------------------------------------------------------
@@ -898,12 +970,17 @@ def get_client_integrations() -> dict[str, Any]:
 def _register_roshi_ecosystem() -> None:
     try:
         from .roshi_ecosystem import register_async
+        cs = ConfigStore()
+        cfg = cs.load()
+        hcfg = load_hosting_config(cs.path.parent)
         register_async(
             server_id='roshi-agent-board-mcp',
             name="Roshi's Agent Board MCP",
             blurb='100% local cross-project, cross-AI real-time message board and orchestration bus.',
             local_hostname='roshi.board.local',
-            port=8785,
+            port=cfg.daemon_port,
+            bind_host=cfg.daemon_host,
+            expected_exposure=hcfg['mode'],
             category='mcp',
             avatar_preset='mcp-bridge',
             health_url='https://roshi.board.local/api/health',

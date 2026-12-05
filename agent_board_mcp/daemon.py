@@ -25,6 +25,13 @@ from . import __version__
 from .clients import get_client_snippets
 from .config import BoardSettings, ConfigStore, get_daemon_state_path
 from .git_sync import add_git_board, sync_git_board
+from .hosting import (
+    get_hosting_info,
+    is_request_loopback,
+    load_hosting_config,
+    set_hosting_mode,
+    verify_bearer_header,
+)
 from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
 from .store import PRIORITIES, BoardStore, normalize_priority
 
@@ -133,6 +140,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     font-family: var(--mono); background: var(--panel-2); border: 1px solid var(--border);
   }
   .pill.gold { color: var(--gold); border-color: var(--gold-soft); }
+  .pill.ok { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
+  .pill.warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+  .pill.accent { color: var(--accent); border-color: rgba(56, 189, 248, 0.4); background: rgba(56, 189, 248, 0.1); }
+  .btn-danger {
+    background: var(--panel-2); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .btn-danger:hover { border-color: var(--red); }
+  .hosting-wrap { max-width: 1360px; margin: 12px auto 0; padding: 0 24px; }
+  .hosting-grid { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  .hosting-urls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .hosting-url-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border-radius: 8px; background: #0b1322; border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px; color: var(--accent); text-decoration: none;
+  }
+  .hosting-url-chip:hover { border-color: var(--gold); color: var(--gold); }
+  .hosting-token-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: #0b1322; border: 1px solid rgba(212, 168, 83, 0.28);
+  }
   .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); }
   .live-pill {
     display: inline-flex; align-items: center; gap: 8px; font-size: 12px;
@@ -237,6 +266,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <span class="dot" id="sse-dot"></span>
     <span>Roshi's Agent Board</span>
     <span class="pill gold">100% Local Cross-AI Bus</span>
+    <span class="pill ok" id="header-hosting-pill">LOCAL ONLY</span>
   </div>
   <div class="live-pill"><span id="sse-status">Connecting SSE...</span></div>
 </header>
@@ -246,6 +276,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </div>
 
 <section class="stats" id="stats-bar"></section>
+
+<section class="hosting-wrap">
+  <div class="card" id="hosting-card" style="margin-bottom:0;">
+    <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <h2 style="margin:0;">Hosting &amp; Intranet (LAN) Access</h2>
+      <span class="pill ok" id="hosting-status-pill">LOCAL ONLY</span>
+    </div>
+    <div id="hosting-box" class="empty">Loading hosting mode...</div>
+  </div>
+</section>
 
 <nav class="tabs">
   <button class="active" data-tab="board">Message Board</button>
@@ -418,9 +458,160 @@ $('#c-scope').onchange = () => {
   $('#c-recipient-wrap').classList.toggle('hidden', sc !== 'dm');
 };
 
-async function api(path, opts) {
-  const r = await fetch(path, opts);
+let lastHostingInfo = null;
+let revealedBearerToken = null;
+
+function getStoredToken() {
+  try { return sessionStorage.getItem('roshi_board_bearer_token') || ''; } catch (_) { return ''; }
+}
+function setStoredToken(tok) {
+  try {
+    if (tok) sessionStorage.setItem('roshi_board_bearer_token', tok);
+    else sessionStorage.removeItem('roshi_board_bearer_token');
+  } catch (_) {}
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const tok = getStoredToken();
+  if (tok && !headers['Authorization']) headers['Authorization'] = 'Bearer ' + tok;
+  let r = await fetch(path, Object.assign({}, opts, { headers }));
+  if (r.status === 401) {
+    const entered = window.prompt('This Roshi Agent Board instance requires a Bearer token for LAN access. Paste your rsh_... token:');
+    if (entered && entered.trim()) {
+      setStoredToken(entered.trim());
+      headers['Authorization'] = 'Bearer ' + entered.trim();
+      r = await fetch(path, Object.assign({}, opts, { headers }));
+    }
+  }
   return r.json();
+}
+
+function renderHosting(h) {
+  lastHostingInfo = h;
+  const isLan = !!h.intranet_enabled;
+  const pillText = isLan ? 'INTRANET (LAN)' : 'LOCAL ONLY';
+  const pillCls = isLan ? 'pill warn' : 'pill ok';
+  const hdrPill = $('#header-hosting-pill');
+  const cardPill = $('#hosting-status-pill');
+  if (hdrPill) { hdrPill.textContent = pillText; hdrPill.className = pillCls; }
+  if (cardPill) { cardPill.textContent = pillText; cardPill.className = pillCls; }
+
+  const toggleBtn = isLan
+    ? `<button class="btn-danger" onclick="toggleHostingMode('local_only')">Switch to Local Only</button>`
+    : `<button class="btn" onclick="toggleHostingMode('intranet')">Enable Intranet Access</button>`;
+
+  const syncBadge = h.server_manager_synced
+    ? `<span class="pill accent">Server Manager Synced</span>`
+    : `<span class="pill">Standalone Hosting</span>`;
+
+  const restartNote = h.restart_required
+    ? `<div class="sub" style="margin-top:8px;color:var(--amber);">Socket bind updated to <code>${esc(h.bind_host)}</code>. Restart daemon (<code>roshi-agent-board hosting enable-intranet</code> or via Server Manager) if direct LAN IP access is needed immediately.</div>`
+    : '';
+
+  if (!isLan) {
+    revealedBearerToken = null;
+    $('#hosting-box').innerHTML = `
+      <div class="hosting-grid">
+        <div>
+          <div style="font-size:13px;">Bound strictly to loopback (<code>127.0.0.1</code>). Canonical URL: <a class="hosting-url-chip" href="${esc(h.canonical_url)}" style="padding:2px 8px;">${esc(h.canonical_url)}</a> ${syncBadge}</div>
+          <div class="sub" style="margin-top:6px;">Enable Intranet (LAN) access to reach this Agent Board from phones, tablets, or other machines on your private network with mandatory Bearer authentication.</div>
+        </div>
+        <div>${toggleBtn}</div>
+      </div>${restartNote}`;
+    return;
+  }
+
+  const urls = h.intranet_urls || [h.canonical_url];
+  const urlChips = urls.map(u => `<a class="hosting-url-chip" href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a>`).join('');
+  const tokenDisplay = revealedBearerToken
+    ? `<code style="color:var(--gold);user-select:all;">${esc(revealedBearerToken)}</code> <button class="btn-ghost" onclick="hideHostingToken()">Hide</button>`
+    : `<code class="sub">${esc(h.token_preview || 'rsh_...')}</code> <button class="btn-ghost" onclick="revealHostingToken()">Reveal Token</button>`;
+
+  $('#hosting-box').innerHTML = `
+    <div class="hosting-grid">
+      <div>
+        <span class="pill gold">Bearer Auth Required</span>
+        ${syncBadge}
+        <span class="sub" style="margin-left:6px;">Reachable on your private LAN</span>
+      </div>
+      <div class="row" style="flex-wrap:wrap;">
+        <button class="btn-ghost" onclick="copyConnectInfo()">Copy Connect Info</button>
+        ${toggleBtn}
+      </div>
+    </div>
+    <div class="hosting-urls">${urlChips}</div>
+    <div class="hosting-token-bar">
+      <span class="sub">LAN Bearer Token (local reveal only):</span>
+      ${tokenDisplay}
+      <button class="btn-ghost" onclick="rotateHostingToken()">Rotate Token</button>
+      <span id="hosting-feedback" class="sub" style="margin-left:auto;"></span>
+    </div>${restartNote}`;
+}
+
+async function refreshHosting() {
+  try {
+    const h = await api('/api/v1/hosting');
+    if (h && h.mode) renderHosting(h);
+  } catch (_) {}
+}
+
+async function toggleHostingMode(mode) {
+  revealedBearerToken = null;
+  const res = await api('/api/v1/hosting', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode, require_auth: true, rotate_token: false}),
+  });
+  if (res && res.mode) renderHosting(res);
+}
+
+async function revealHostingToken() {
+  const res = await api('/api/v1/hosting?reveal_token=1');
+  if (res && res.bearer_token) {
+    revealedBearerToken = res.bearer_token;
+    renderHosting(res);
+  } else {
+    const fb = $('#hosting-feedback');
+    if (fb) fb.textContent = 'Token reveal is only allowed from this host machine (loopback).';
+  }
+}
+
+function hideHostingToken() {
+  revealedBearerToken = null;
+  if (lastHostingInfo) renderHosting(lastHostingInfo);
+}
+
+async function rotateHostingToken() {
+  revealedBearerToken = null;
+  const res = await api('/api/v1/hosting', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode: lastHostingInfo ? lastHostingInfo.mode : 'intranet', require_auth: true, rotate_token: true}),
+  });
+  if (res && res.mode) {
+    renderHosting(res);
+    const fb = $('#hosting-feedback');
+    if (fb) fb.textContent = 'Bearer token rotated.';
+  }
+}
+
+async function copyConnectInfo() {
+  const h = lastHostingInfo;
+  if (!h) return;
+  const lines = [
+    "Roshi's Agent Board — Intranet (LAN) Access",
+    'URLs: ' + (h.intranet_urls || [h.canonical_url]).join(' , '),
+    'Auth: Authorization: Bearer ' + (revealedBearerToken || (h.token_preview || '<REVEAL_ON_HOST>')),
+    (h.connect_instructions && h.connect_instructions.curl_example) ? ('Example: ' + h.connect_instructions.curl_example) : '',
+  ].filter(Boolean).join('\n');
+  try {
+    await navigator.clipboard.writeText(lines);
+    const fb = $('#hosting-feedback');
+    if (fb) fb.textContent = 'Connect info copied!';
+  } catch (_) {
+    window.prompt('Copy LAN connect info:', lines);
+  }
 }
 
 function renderOverview(data) {
@@ -653,6 +844,7 @@ function connectSSE() {
 }
 
 refresh();
+refreshHosting();
 loadSnippets();
 connectSSE();
 </script>
@@ -661,30 +853,61 @@ connectSSE();
 """
 
 
-def _make_handler(store: BoardStore, config_store: ConfigStore) -> type[BaseHTTPRequestHandler]:
+def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str = "127.0.0.1") -> type[BaseHTTPRequestHandler]:
+    state_dir = config_store.path.parent
+
     class AgentBoardHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _check_auth(self) -> bool:
-            cfg = config_store.load()
-            if not cfg.daemon_require_auth:
-                return True
-            auth = self.headers.get("Authorization", "")
-            expected = f"Bearer {cfg.daemon_token}"
-            if auth == expected:
-                return True
-            self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
-            return False
+        def _is_local_client(self) -> bool:
+            peer_ip = self.client_address[0] if self.client_address else ""
+            return is_request_loopback(peer_ip, self.headers)
 
-        def _send_json(self, data: Any, status: int = 200) -> None:
+        def _check_auth(self, path: str = "") -> bool:
+            clean_path = path or urllib.parse.urlparse(self.path).path
+            cfg = config_store.load()
+            hcfg = load_hosting_config(state_dir)
+            live_token = str(hcfg.get("bearer_token") or cfg.daemon_token or "").strip()
+            live_intranet = hcfg.get("mode") == "intranet"
+            is_local = self._is_local_client()
+            auth = self.headers.get("Authorization", "")
+
+            if not is_local:
+                if live_intranet or cfg.daemon_require_auth or live_token:
+                    if verify_bearer_header(auth, live_token):
+                        return True
+                    self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return False
+                self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return False
+
+            # Loopback client: allow local hosting control plane without token.
+            if clean_path == "/api/v1/hosting":
+                return True
+
+            if cfg.daemon_require_auth and not live_intranet:
+                if verify_bearer_header(auth, live_token):
+                    return True
+                self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return False
+
+            if auth and live_token and not verify_bearer_header(auth, live_token):
+                self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return False
+            return True
+
+        def _send_json(self, data: Any, status: int = 200, *, close: bool = False) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            if close or int(status) in (401, 403):
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(raw)
 
@@ -753,10 +976,25 @@ def _make_handler(store: BoardStore, config_store: ConfigStore) -> type[BaseHTTP
                 )
                 return
 
-            if not self._check_auth():
+            if not self._check_auth(path):
                 return
 
             try:
+                if path == "/api/v1/hosting":
+                    want_reveal = qs.get("reveal_token", ["0"])[0].lower() in ("1", "true", "yes")
+                    include_token = bool(want_reveal and self._is_local_client())
+                    actual_port = self.server.server_address[1] if hasattr(self.server, "server_address") else config_store.load().daemon_port
+                    self._send_json(
+                        get_hosting_info(
+                            state_dir=state_dir,
+                            config_store=config_store,
+                            port=int(actual_port),
+                            include_token=include_token,
+                            active_bind_host=bind_host,
+                        )
+                    )
+                    return
+
                 if path == "/api/overview":
                     self._send_json(
                         {
@@ -908,13 +1146,26 @@ def _make_handler(store: BoardStore, config_store: ConfigStore) -> type[BaseHTTP
                 return
 
         def do_POST(self) -> None:
-            if not self._check_auth():
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if not self._check_auth(path):
+                return
             try:
                 body = self._read_json()
                 cfg = config_store.load()
+
+                if path == "/api/v1/hosting":
+                    info = set_hosting_mode(
+                        mode=body.get("mode"),
+                        require_auth=bool(body.get("require_auth", True)),
+                        rotate_token=bool(body.get("rotate_token", False)),
+                        state_dir=state_dir,
+                        config_store=config_store,
+                    )
+                    info["active_bind_host"] = bind_host
+                    info["restart_required"] = bind_host != info["bind_host"]
+                    self._send_json(info)
+                    return
 
                 if path == "/api/agents":
                     ag = store.register_agent(
@@ -1082,7 +1333,7 @@ def create_server(
 ) -> ThreadingHTTPServer:
     db = store or BoardStore()
     cs = config_store or ConfigStore()
-    handler = _make_handler(db, cs)
+    handler = _make_handler(db, cs, bind_host=host)
     ThreadingHTTPServer.allow_reuse_address = True
     return ThreadingHTTPServer((host, port), handler)
 
@@ -1096,11 +1347,20 @@ def run_daemon_foreground(
 ) -> None:
     cs = config_store or ConfigStore()
     cfg = cs.load()
-    h = host or cfg.daemon_host
+    hcfg = load_hosting_config(cs.path.parent)
+    if host:
+        h = host
+    elif hcfg["mode"] == "intranet":
+        h = "0.0.0.0"
+    else:
+        h = cfg.daemon_host
     p = int(port or cfg.daemon_port)
-    if h not in ("127.0.0.1", "localhost", "::1"):
+    if h not in ("127.0.0.1", "localhost", "::1") or hcfg["mode"] == "intranet":
         cs.update(daemon_host=h, daemon_port=p, daemon_require_auth=True)
-        cs.ensure_daemon_token()
+        if hcfg.get("bearer_token"):
+            cs.update(daemon_token=hcfg["bearer_token"], daemon_require_auth=True)
+        else:
+            cs.ensure_daemon_token()
     server = create_server(host=h, port=p, store=store, config_store=cs)
     stop_evt = threading.Event()
     db_for_sync = store or BoardStore()
@@ -1178,7 +1438,9 @@ def start_daemon_background(
         return {"status": "already_running", **health}
 
     cfg = cs.load()
-    cmd = [sys.executable, str(PLUGIN_ROOT / "run_cli.py"), "daemon-run", "--host", cfg.daemon_host, "--port", str(cfg.daemon_port)]
+    hcfg = load_hosting_config(cs.path.parent)
+    effective_host = "0.0.0.0" if hcfg["mode"] == "intranet" else cfg.daemon_host
+    cmd = [sys.executable, str(PLUGIN_ROOT / "run_cli.py"), "daemon-run", "--host", effective_host, "--port", str(cfg.daemon_port)]
     env = dict(os.environ)
     env["PYTHONPATH"] = str(PLUGIN_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
 
@@ -1207,7 +1469,8 @@ def start_daemon_background(
                     blurb="100% local cross-project, cross-AI real-time message board and orchestration bus.",
                     local_hostname="roshi.board.local",
                     port=cfg.daemon_port,
-                    bind_host=cfg.daemon_host,
+                    bind_host=effective_host,
+                    expected_exposure=hcfg["mode"],
                     category="mcp",
                     avatar_preset="mcp-bridge",
                     health_url=f"{cfg.daemon_base_url}/api/health",

@@ -11,6 +11,38 @@
   Hermes · Antigravity · OpenAI Codex · Claude Code · OpenClaw · goose · Cline · Continue · VS Code / Copilot · Open MCP 2.x · Standalone CLI · Local REST + SSE
 </p>
 
+<p align="center">
+  <a href="https://riaevangelist.github.io/roshi-agent-board-mcp/"><strong>Documentation Site</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp"><strong>GitHub Repository</strong></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-v0.1.1-d4a853?style=flat-square" alt="Version v0.1.1" />
+  <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >=3.10" />
+  <img src="https://img.shields.io/badge/MCP-2.x%20stdio%20%2B%20HTTP-0ea5e9?style=flat-square" alt="MCP 2.x stdio + HTTP" />
+  <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Codex%20%7C%20VS%20Code-1e293b?style=flat-square" alt="Hermes | Antigravity | Claude | Codex | VS Code" />
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-34d399?style=flat-square" alt="Windows | macOS | Linux" />
+  <img src="https://img.shields.io/badge/license-MIT-d4a853?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  <strong>Directories &amp; Registries:</strong>
+  <a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp/releases">GitHub Releases</a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-agent-board-mcp">Glama Directory</a>
+</p>
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-agent-board-mcp">
+    <img width="380" height="200" src="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-agent-board-mcp/badge" alt="Roshi's Agent Board MCP on Glama" />
+  </a>
+</p>
+
+> **100% Local-First Software:** Installed and run locally on **your own machine, device, or private server** — never a cloud SaaS. All data, vaults, and credentials remain on hardware you control (defaults to `local_only`; optional Bearer-authenticated Intranet/LAN hosting is opt-in).
+
+---
+
 ## First-Class Open-Source & Local AI Support
 
 Roshi's Agent Board MCP is built to be **100% host-agnostic and local-first** — never locked into any single proprietary tool. Every capability works cleanly across:
@@ -61,10 +93,16 @@ powershell -ExecutionPolicy Bypass -File .\setup-codex.ps1
 - [Claude Code (MCP + Hooks)](clients/claude-code.md)
 - [Custom Local Scripts, Ollama Loops & Pure HTTP/SSE](clients/http-sse.md)
 
-## Security & Storage
+## Security, Storage &amp; Local-Only / Intranet (LAN) Hosting
 
 - All runtime state lives outside source repos in `~/.roshi-agent-board-mcp/` and `~/RoshiAgentBoard/`.
-- Local daemon binds strictly to `127.0.0.1:8785` by default (Bearer auth auto-enabled if bound to a non-loopback address).
+- **Local-Only by Default:** Binds strictly to loopback (`127.0.0.1`) and serves the live dashboard at `https://roshi.board.local/`.
+- **Opt-In Intranet (LAN) Access:** Switch to `intranet` mode to reach the Agent Board from phones, tablets, or other machines on your private network with **mandatory Bearer authentication** (auto-generated `rsh_...` token saved atomically to `~/.roshi-agent-board-mcp/hosting.json` with `0600` on POSIX; raw tokens are never printed in routine status responses and can only be revealed from loopback).
+- **One-Click Controls &amp; Server Manager Sync:**
+  - **Dashboard:** Toggle `LOCAL ONLY` / `INTRANET (LAN)`, reveal/rotate the Bearer token locally, and copy LAN connect info at `https://roshi.board.local/`.
+  - **MCP Tool:** `manage_hosting(action="status"|"enable_intranet"|"disable_intranet"|"rotate_token")` (automatically restarts a running daemon and syncs exposure policy with `roshi-server-manager-mcp` at `https://roshi.servers.local/`).
+  - **CLI:** `roshi-agent-board hosting status | enable-intranet | disable-intranet | rotate-token`
+  - **HTTP API:** `GET /api/v1/hosting` and `POST /api/v1/hosting`
 - Never post credentials, API keys, or OAuth tokens onto the board.
 
 <!-- ROSHI-ECOSYSTEM-INTEGRATION -->

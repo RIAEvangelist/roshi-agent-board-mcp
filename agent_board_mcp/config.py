@@ -52,6 +52,10 @@ def get_daemon_state_path() -> Path:
     return get_state_dir() / "daemon.json"
 
 
+def get_hosting_path() -> Path:
+    return get_state_dir() / "hosting.json"
+
+
 @dataclass
 class BoardSettings:
     daemon_host: str = DEFAULT_HOST
@@ -114,15 +118,31 @@ class ConfigStore:
         self.path = path or get_config_path()
 
     def load(self) -> BoardSettings:
-        if not self.path.exists():
-            return BoardSettings()
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                return BoardSettings.from_dict(raw)
-        except Exception:
-            pass
-        return BoardSettings()
+        settings = BoardSettings()
+        if self.path.exists():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    settings = BoardSettings.from_dict(raw)
+            except Exception:
+                pass
+        hosting_file = self.path.parent / "hosting.json"
+        if hosting_file.exists():
+            try:
+                hraw = json.loads(hosting_file.read_text(encoding="utf-8"))
+                if isinstance(hraw, dict):
+                    hmode = str(hraw.get("mode") or "local_only").strip().lower()
+                    htok = str(hraw.get("bearer_token") or "").strip()
+                    if hmode == "intranet":
+                        settings.daemon_host = "0.0.0.0"
+                        settings.daemon_require_auth = True
+                        if htok:
+                            settings.daemon_token = htok
+                    elif hmode == "local_only":
+                        settings.daemon_host = DEFAULT_HOST
+            except Exception:
+                pass
+        return settings
 
     def save(self, settings: BoardSettings) -> BoardSettings:
         self.path.parent.mkdir(parents=True, exist_ok=True)

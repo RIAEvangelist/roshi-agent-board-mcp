@@ -27,6 +27,7 @@ from .daemon import (
 )
 from .git_sync import add_git_board, sync_git_board
 from .hooks import handle_hook_payload
+from .hosting import get_hosting_info, set_hosting_mode
 from .store import BoardStore
 from .waiter import wait_for_events
 
@@ -109,6 +110,17 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("daemon-stop", help="Stop background daemon")
     sub.add_parser("daemon-status", help="Check daemon status")
+
+    p_host = sub.add_parser("hosting", help="Manage Local-Only vs Intranet (LAN) hosting mode & Bearer auth")
+    host_sub = p_host.add_subparsers(dest="hosting_cmd", required=True)
+    host_sub.add_parser("status", help="Show current hosting mode, canonical URL, LAN URLs, and masked auth status")
+    p_h_en = host_sub.add_parser("enable-intranet", help="Enable Intranet (LAN) access with mandatory Bearer auth")
+    p_h_en.add_argument("--no-restart", action="store_true", help="Do not restart a running daemon automatically")
+    p_h_dis = host_sub.add_parser("disable-intranet", help="Switch back to strict Local-Only (127.0.0.1) hosting")
+    p_h_dis.add_argument("--no-restart", action="store_true", help="Do not restart a running daemon automatically")
+    host_sub.add_parser("rotate-token", help="Rotate the Intranet Bearer token cleanly (never prints raw token)")
+    host_sub.add_parser("start", help="Start the daemon under current hosting mode")
+    host_sub.add_parser("stop", help="Stop the running daemon")
 
     p_gadd = sub.add_parser("git-add", help="Connect a Git repository as a cross-machine/team sync board")
     p_gadd.add_argument("--name", required=True)
@@ -262,6 +274,56 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "daemon-status":
         _print_json(daemon_health(config_store=cs))
         return 0
+
+    if args.cmd == "hosting":
+        state_dir = cs.path.parent
+        if args.hosting_cmd == "status":
+            health = daemon_health(config_store=cs)
+            info = get_hosting_info(state_dir=state_dir, config_store=cs)
+            info["daemon_running"] = bool(health.get("running"))
+            _print_json(info)
+            return 0
+        if args.hosting_cmd in ("enable-intranet", "disable-intranet"):
+            target_mode = "intranet" if args.hosting_cmd == "enable-intranet" else "local_only"
+            was_running = False if args.no_restart else bool(daemon_health(config_store=cs).get("running"))
+            info = set_hosting_mode(
+                mode=target_mode,
+                require_auth=True,
+                rotate_token=False,
+                state_dir=state_dir,
+                config_store=cs,
+            )
+            restarted = False
+            if was_running:
+                stop_daemon(config_store=cs)
+                start_daemon_background(config_store=cs)
+                restarted = True
+            info["daemon_restarted"] = restarted
+            _print_json(info)
+            return 0
+        if args.hosting_cmd == "rotate-token":
+            info = set_hosting_mode(
+                mode=None,
+                require_auth=True,
+                rotate_token=True,
+                state_dir=state_dir,
+                config_store=cs,
+            )
+            info["token_rotated"] = True
+            _print_json(info)
+            return 0
+        if args.hosting_cmd == "start":
+            res = start_daemon_background(config_store=cs)
+            info = get_hosting_info(state_dir=state_dir, config_store=cs)
+            info["daemon"] = res
+            _print_json(info)
+            return 0
+        if args.hosting_cmd == "stop":
+            res = stop_daemon(config_store=cs)
+            info = get_hosting_info(state_dir=state_dir, config_store=cs)
+            info["daemon"] = res
+            _print_json(info)
+            return 0
 
     if args.cmd == "git-add":
         ch_list = [c.strip() for c in args.channels.split(",") if c.strip()]
