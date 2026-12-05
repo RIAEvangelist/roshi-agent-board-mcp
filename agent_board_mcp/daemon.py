@@ -241,7 +241,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </header>
 
 <div class="hero-wrap">
-  <img src="/assets/roshi-agent-board-mcp-header.png?v=3" alt="Roshi's Agent Board MCP" class="hero-banner" />
+  <img src="/assets/roshi-agent-board-mcp-header.png?v=4" alt="Roshi's Agent Board MCP" class="hero-banner" />
 </div>
 
 <section class="stats" id="stats-bar"></section>
