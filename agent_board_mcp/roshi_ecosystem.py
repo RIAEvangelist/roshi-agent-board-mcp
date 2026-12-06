@@ -174,6 +174,13 @@ def register_with_server_manager(
     avatar_preset: str = "mcp-bridge",
     health_url: str = "",
     tags: list[str] | None = None,
+    managed: bool = False,
+    auto_start: bool = False,
+    auto_restart: bool = False,
+    command: str | None = None,
+    args: list[str] | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Self-register this Roshi MCP with `roshi-server-manager-mcp` when present; no-op cleanly if absent."""
     alias = local_hostname[:-6] + ".localhost" if local_hostname.endswith(".local") else f"{local_hostname}.localhost"
@@ -204,9 +211,19 @@ def register_with_server_manager(
         "avatar_value": avatar_preset,
         "health_url": health_url,
         "tags": list(tags or ["roshi-mcp", "twin"]),
-        "managed": False,
+        "managed": bool(managed),
+        "auto_start": bool(auto_start),
+        "auto_restart": bool(auto_restart),
         "allow_port_conflict": True,
     }
+    if command:
+        payload["command"] = command
+    if args is not None:
+        payload["args"] = list(args)
+    if cwd:
+        payload["cwd"] = cwd
+    if env:
+        payload["env"] = dict(env)
     res = _http_json("POST", f"{SERVER_MANAGER_URL}/api/v1/servers", payload=payload, timeout=1.2)
     return {
         "registered": bool(res and res.get("status") == "ok"),

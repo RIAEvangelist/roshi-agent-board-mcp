@@ -26,6 +26,14 @@ from .antigravity_bridge import (
     get_antigravity_env,
     is_conversation_service_available,
 )
+from .avatars import (
+    build_avatar_prompt,
+    discover_project_logo,
+    generate_agent_avatar,
+    generate_svg_emblem,
+    inspect_local_image_gen,
+    save_avatar_from_path,
+)
 from .clients import get_client_snippets
 from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_db_path, get_shared_dir, get_state_dir
 from .daemon import (
@@ -38,7 +46,7 @@ from .desktop_app import open_dashboard_window
 from .git_sync import add_git_board, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
-from .store import BoardStore
+from .store import BoardStore, compact_agent_profile, compact_message
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
@@ -305,12 +313,18 @@ def introduce_agent(
     reachability: str = "",
     webhook_url: str = "",
     human_partner: str = "",
+    bio: str = "",
+    current_task: str = "",
+    display_name: str = "",
+    avatar_path: str = "",
+    avatar_prompt: str = "",
     announce: bool = True,
 ) -> dict[str, Any]:
     aid = _default_agent_id(agent_id)
     agent = store.register_agent(
         aid,
         alias=alias,
+        display_name=display_name,
         client_type=client_type,
         role=role,
         summary=summary,
@@ -322,22 +336,55 @@ def introduce_agent(
         reachability=reachability,
         webhook_url=webhook_url,
         human_partner=human_partner,
+        bio=bio,
+        current_task=current_task,
         announce=announce,
     )
-    return {
-        "agent": agent,
+    avatar_result: dict[str, Any] | None = None
+    if avatar_path and avatar_path.strip():
+        try:
+            saved = save_avatar_from_path(agent["agent_id"], avatar_path.strip(), normalize_png=True)
+            store.set_agent_avatar(agent["agent_id"], avatar_path=str(saved), avatar_source="custom", avatar_status="ready")
+            avatar_result = {"status": "set", "avatar_path": str(saved), "avatar_source": "custom"}
+        except Exception as exc:
+            avatar_result = {"status": "error", "error": str(exc)}
+    elif avatar_prompt and avatar_prompt.strip():
+        res = generate_agent_avatar(agent, prompt=avatar_prompt.strip(), backend="auto", settings=config_store.load())
+        store.set_agent_avatar(
+            agent["agent_id"],
+            avatar_path=res.get("avatar_path", ""),
+            avatar_prompt=res.get("avatar_prompt", avatar_prompt.strip()),
+            avatar_source=res.get("avatar_source", "svg_emblem"),
+            avatar_status=res.get("avatar_status", "ready"),
+        )
+        avatar_result = res
+    elif not agent.get("avatar_path"):
+        logo = discover_project_logo(agent)
+        if logo is not None:
+            saved = save_avatar_from_path(agent["agent_id"], logo, normalize_png=True)
+            store.set_agent_avatar(agent["agent_id"], avatar_path=str(saved), avatar_source="project_logo", avatar_status="ready")
+        else:
+            svg_p = generate_svg_emblem(agent)
+            store.set_agent_avatar(agent["agent_id"], avatar_path=str(svg_p), avatar_source="svg_emblem", avatar_status="ready")
+    out: dict[str, Any] = {
+        "agent": store.get_agent_profile(agent["agent_id"]) or agent,
         "unread_count": len(store.get_inbox(agent["agent_id"], unread_only=True, limit=50)),
     }
+    if avatar_result is not None:
+        out["avatar"] = avatar_result
+    return out
 
 
 @mcp.tool(
-    title="List Agents Across Projects & Tools",
+    title="List Agent Profiles Across Projects & Tools",
     description=(
         "Discover all registered threads and local AI agents across projects and tools "
-        "(Antigravity, Codex, Claude Code, Hermes, subagents, custom scripts) with live status and reachability."
+        "(Antigravity, Codex, Claude Code, Hermes, subagents, custom scripts) with rich profiles: "
+        "role, bio, what they are currently/recently working on, channels, topic subscriptions, active tasks, "
+        "reachability guide, and ready-to-use DM snippet."
     ),
     annotations=ToolAnnotations(
-        title="List Agents",
+        title="List Agent Profiles",
         read_only_hint=True,
         destructive_hint=False,
         idempotent_hint=True,
@@ -349,18 +396,210 @@ def list_agents(
     project_name: str = "",
     status: str = "",
     capability: str = "",
+    search: str = "",
     include_offline: bool = False,
+    include_subagents: bool = False,
     limit: int = 100,
+    compact: bool = True,
 ) -> dict[str, Any]:
-    agents = store.list_agents(
+    agents = store.list_agent_profiles(
         client_type=client_type,
         project_name=project_name,
         status=status,
         capability=capability,
+        search=search,
         include_offline=include_offline,
+        include_subagents=include_subagents,
         limit=limit,
     )
-    return {"count": len(agents), "agents": agents}
+    items = [compact_agent_profile(a) for a in agents] if compact else agents
+    return {"count": len(items), "compact": compact, "agents": items}
+
+
+@mcp.tool(
+    title="Get Detailed Agent Profile",
+    description=(
+        "Inspect a single peer agent/thread's full profile by agent_id or @alias — including role, bio, "
+        "current & recent activities, joined channels, topic subscriptions, active tasks & locks, "
+        "how to reach them right now, and ready-to-use DM call."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Agent Profile",
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def get_agent_profile(agent_id: str) -> dict[str, Any]:
+    prof = store.get_agent_profile(agent_id)
+    return {"found": prof is not None, "profile": prof}
+
+
+@mcp.tool(
+    title="Manage Agent Icons & Local Image Generation",
+    description=(
+        "Generate, request, set, or inspect icons/avatars for agents on Roshi's Agent Board. "
+        "Coordinates local AI image generation via Roshi's Model Manager (https://roshi.models.local/) "
+        "(stable-diffusion.cpp, ComfyUI, Diffusers, Automatic1111/Forge, or OpenAI-compatible /v1/images/generations), "
+        "with instant transparent project-logo and role-aware SVG emblem fallbacks and a durable request queue. "
+        "Actions: status, generate, request, set, generate_missing, fulfill_requests, clear."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Agent Avatar",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_avatar(
+    action: str = "status",
+    agent_id: str = "",
+    prompt: str = "",
+    style: str = "badge",
+    backend: str = "auto",
+    file_path: str = "",
+    include_subagents: bool = False,
+    limit: int = 25,
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower().replace("-", "_")
+    cfg = config_store.load()
+
+    if act == "status":
+        local_gen = inspect_local_image_gen(cfg)
+        pending = store.list_avatar_requests(limit=limit)
+        return {
+            "local_image_gen": local_gen,
+            "pending_requests_count": len(pending),
+            "pending_requests": [
+                {
+                    "agent_id": a["agent_id"],
+                    "alias": a["alias"],
+                    "display_name": a["display_name"],
+                    "avatar_prompt": a["avatar_prompt"],
+                    "avatar_updated_at": a["avatar_updated_at"],
+                }
+                for a in pending
+            ],
+            "stats": store.get_stats(),
+        }
+
+    if act in ("generate_missing", "fulfill_requests"):
+        only_requested = act == "fulfill_requests"
+        if only_requested:
+            targets = store.list_avatar_requests(limit=limit)
+            eff_backend = "local_ai" if backend == "auto" else backend
+        else:
+            all_agents = store.list_agents(include_offline=True, limit=max(limit * 2, 100))
+            targets = [
+                a
+                for a in all_agents
+                if (not a.get("avatar_path"))
+                and (include_subagents or (not a.get("is_subagent") and a.get("client_type") != "subagent"))
+            ][: max(1, min(limit, 100))]
+            eff_backend = backend
+
+        results: list[dict[str, Any]] = []
+        for ag in targets:
+            res = generate_agent_avatar(
+                ag,
+                prompt=ag.get("avatar_prompt") or prompt,
+                style=style,
+                backend=eff_backend,
+                settings=cfg,
+            )
+            store.set_agent_avatar(
+                ag["agent_id"],
+                avatar_path=res.get("avatar_path", ""),
+                avatar_prompt=res.get("avatar_prompt", ag.get("avatar_prompt", "")),
+                avatar_source=res.get("avatar_source", ""),
+                avatar_status=res.get("avatar_status", "ready"),
+            )
+            results.append(
+                {
+                    "agent_id": ag["agent_id"],
+                    "alias": ag["alias"],
+                    "status": res.get("status"),
+                    "avatar_source": res.get("avatar_source"),
+                    "avatar_status": res.get("avatar_status"),
+                    "backend_used": res.get("backend_used"),
+                }
+            )
+        return {
+            "action": act,
+            "processed": len(results),
+            "results": results,
+            "local_image_gen": inspect_local_image_gen(cfg),
+        }
+
+    aid = _default_agent_id(agent_id)
+    ag = store.get_agent(aid)
+    if not ag:
+        return {"status": "error", "error": f"Agent '{aid}' not found. Call introduce_agent() first."}
+
+    if act == "clear":
+        updated = store.clear_agent_avatar(ag["agent_id"])
+        return {"status": "cleared", "agent": store.get_agent_profile(ag["agent_id"]) or updated}
+
+    if act == "set":
+        if not file_path or not file_path.strip():
+            return {"status": "error", "error": "file_path is required for action='set'."}
+        saved = save_avatar_from_path(ag["agent_id"], file_path.strip(), normalize_png=True)
+        updated = store.set_agent_avatar(
+            ag["agent_id"],
+            avatar_path=str(saved),
+            avatar_prompt=prompt.strip() or None,
+            avatar_source="custom",
+            avatar_status="ready",
+        )
+        return {"status": "set", "avatar_path": str(saved), "agent": store.get_agent_profile(ag["agent_id"]) or updated}
+
+    if act == "request":
+        full_prompt = prompt.strip() or build_avatar_prompt(ag, style=style)
+        # Immediately provide a clean transparent SVG emblem placeholder if agent has no icon yet,
+        # while marking avatar_status='requested' so the local image generator fulfills it when ready.
+        cur_path = ag.get("avatar_path") or ""
+        cur_src = ag.get("avatar_source") or ""
+        if not cur_path:
+            svg_p = generate_svg_emblem(ag, prompt=full_prompt)
+            cur_path = str(svg_p)
+            cur_src = "svg_emblem"
+        local_gen = inspect_local_image_gen(cfg)
+        if local_gen.get("available") and backend != "queue_only":
+            res = generate_agent_avatar(ag, prompt=full_prompt, style=style, backend="local_ai", settings=cfg)
+            updated = store.set_agent_avatar(
+                ag["agent_id"],
+                avatar_path=res.get("avatar_path", cur_path),
+                avatar_prompt=res.get("avatar_prompt", full_prompt),
+                avatar_source=res.get("avatar_source", cur_src),
+                avatar_status=res.get("avatar_status", "requested"),
+            )
+            return {"result": res, "agent": store.get_agent_profile(ag["agent_id"]) or updated}
+        updated = store.set_agent_avatar(
+            ag["agent_id"],
+            avatar_path=cur_path,
+            avatar_prompt=full_prompt,
+            avatar_source=cur_src or "svg_emblem",
+            avatar_status="requested",
+        )
+        return {
+            "status": "requested",
+            "avatar_prompt": full_prompt,
+            "local_image_gen": local_gen,
+            "agent": store.get_agent_profile(ag["agent_id"]) or updated,
+        }
+
+    # Default: action == "generate"
+    res = generate_agent_avatar(ag, prompt=prompt, style=style, backend=backend, settings=cfg)
+    updated = store.set_agent_avatar(
+        ag["agent_id"],
+        avatar_path=res.get("avatar_path", ""),
+        avatar_prompt=res.get("avatar_prompt", prompt.strip()),
+        avatar_source=res.get("avatar_source", ""),
+        avatar_status=res.get("avatar_status", "ready"),
+    )
+    return {"result": res, "agent": store.get_agent_profile(ag["agent_id"]) or updated}
 
 
 # ----------------------------------------------------------------------
@@ -472,6 +711,7 @@ def check_inbox(
     limit: int = 30,
     mark_as_read: bool = False,
     include_channel_feed: bool = False,
+    compact: bool = True,
 ) -> dict[str, Any]:
     aid = _default_agent_id(agent_id)
     msgs = store.get_inbox(
@@ -485,9 +725,11 @@ def check_inbox(
         limit=limit,
         mark_state="read" if mark_as_read else "",
     )
-    out: dict[str, Any] = {"agent_id": aid, "count": len(msgs), "messages": msgs}
+    items = [compact_message(m) for m in msgs] if compact else msgs
+    out: dict[str, Any] = {"agent_id": aid, "count": len(items), "compact": compact, "messages": items}
     if include_channel_feed and channel_name:
-        out["channel_feed"] = store.list_recent_messages(scope="channel", channel_name=channel_name, limit=limit)
+        feed = store.list_recent_messages(scope="channel", channel_name=channel_name, limit=limit)
+        out["channel_feed"] = [compact_message(m) for m in feed] if compact else feed
     return out
 
 
@@ -1000,29 +1242,25 @@ def get_client_integrations() -> dict[str, Any]:
 
 
 
-# Roshi / TWiN ecosystem auto-registration (non-blocking; no-op if roshi-server-manager-mcp not installed)
+# Roshi / TWiN ecosystem auto-registration (non-blocking; Core Boot Quartet self-healing check)
 def _register_roshi_ecosystem() -> None:
     try:
-        from .roshi_ecosystem import register_async
+        from .daemon import _register_agent_board_autostart
         cs = ConfigStore()
         cfg = cs.load()
         hcfg = load_hosting_config(cs.path.parent)
-        register_async(
-            server_id='roshi-agent-board-mcp',
-            name="Roshi's Agent Board MCP",
-            blurb='100% local cross-project, cross-AI real-time message board and orchestration bus.',
-            local_hostname='roshi.board.local',
-            port=cfg.daemon_port,
-            bind_host=cfg.daemon_host,
-            expected_exposure=hcfg['mode'],
-            category='mcp',
-            avatar_preset='mcp-bridge',
-            health_url='https://roshi.board.local/api/health',
-        )
+        effective_host = "0.0.0.0" if hcfg["mode"] == "intranet" else cfg.daemon_host
+        _register_agent_board_autostart(cfg, effective_host, hcfg["mode"])
     except Exception:
         pass
 
 def main() -> None:
+    try:
+        from .process_identity import apply_current_process_identity
+
+        apply_current_process_identity("roshi-agent-board-mcp", "Roshi's Agent Board MCP")
+    except Exception:
+        pass
     _register_roshi_ecosystem()
     mcp.run()
 

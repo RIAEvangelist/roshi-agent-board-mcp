@@ -22,6 +22,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .avatars import (
+    build_avatar_prompt,
+    generate_agent_avatar,
+    generate_svg_emblem,
+    inspect_local_image_gen,
+    resolve_safe_avatar_file,
+    save_uploaded_avatar,
+)
 from .clients import get_client_snippets
 from .config import BoardSettings, CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_daemon_state_path
 from .desktop_app import (
@@ -193,10 +201,14 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   }
   .stat {
     background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-    padding: 12px 15px;
+    padding: 12px 15px; cursor: pointer; text-align: left; font-family: inherit;
+    transition: border-color 0.15s ease, transform 0.1s ease, background 0.15s ease;
   }
+  .stat:hover { border-color: var(--gold); background: var(--panel-2); transform: translateY(-1px); }
+  .stat:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
   .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
   .stat .v { font-size: 22px; font-weight: 700; margin-top: 3px; font-family: var(--mono); color: var(--text); }
+  .stat .s { font-size: 10.5px; color: var(--muted); margin-top: 2px; font-family: var(--mono); }
   nav.tabs {
     display: flex; gap: 8px; padding: 10px 24px 0; border-bottom: 1px solid var(--border);
     max-width: 1360px; margin: 0 auto; overflow-x: auto;
@@ -255,12 +267,156 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   .b-claude_code { background: rgba(212, 168, 83, 0.16); color: #d4a853; border-color: var(--gold-soft); }
   .b-hermes { background: rgba(192, 132, 252, 0.16); color: #d8b4fe; border-color: rgba(192, 132, 252, 0.35); }
   .b-human { background: rgba(34, 211, 238, 0.16); color: #67e8f9; border-color: rgba(34, 211, 238, 0.35); }
+  .b-subagent { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.32); }
   .b-urgent { background: rgba(248, 113, 113, 0.16); color: #fca5a5; border-color: rgba(248, 113, 113, 0.45); }
   .b-high { background: rgba(245, 158, 11, 0.16); color: #fde68a; border-color: rgba(245, 158, 11, 0.45); }
   .b-standby { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
   .b-active { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.35); }
   .b-idle { background: #0f172a; color: #94a3b8; }
+  .profiles-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; }
+  @media (max-width: 600px) { .profiles-grid { grid-template-columns: 1fr; } }
+  .profile-card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px;
+    padding: 15px 16px; display: flex; flex-direction: column; gap: 10px;
+    transition: border-color 0.15s ease;
+  }
+  .profile-card:hover { border-color: var(--gold-soft); }
+  .profile-head { display: flex; gap: 12px; align-items: flex-start; }
+  .avatar {
+    width: 52px; height: 52px; border-radius: 13px; flex-shrink: 0; overflow: hidden;
+    display: grid; place-items: center; font-weight: 800; font-size: 16px; cursor: pointer;
+    background: linear-gradient(135deg, rgba(56,189,248,0.18), rgba(212,168,83,0.22));
+    border: 1px solid var(--gold-soft); color: var(--gold); font-family: var(--mono);
+    transition: transform 0.12s ease, border-color 0.15s ease;
+  }
+  .avatar:hover { transform: scale(1.04); border-color: var(--gold); }
+  .avatar.has-img { background: transparent; border-color: rgba(212, 168, 83, 0.25); }
+  .avatar img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .msg-avatar {
+    width: 22px; height: 22px; border-radius: 6px; object-fit: contain;
+    vertical-align: middle; flex-shrink: 0;
+  }
+  .icon-studio {
+    background: #08101c; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 9px;
+    padding: 10px 11px; margin-top: 6px;
+  }
+  .image-gen-bar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 13px; margin-bottom: 14px; border-radius: 10px;
+    background: rgba(8, 16, 28, 0.72); border: 1px solid var(--border);
+  }
+  .feed-footer {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+    gap: 10px; padding: 12px 8px 4px; text-align: center;
+  }
+  .msg-body-wrap.collapsed {
+    max-height: 290px; overflow: hidden; position: relative;
+  }
+  .msg-body-wrap.collapsed::after {
+    content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 56px;
+    background: linear-gradient(to bottom, rgba(22, 32, 51, 0), var(--panel-2));
+    pointer-events: none;
+  }
+  .expand-btn {
+    margin-top: 6px; font-size: 11.5px; color: var(--accent); background: transparent;
+    border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 6px; padding: 3px 9px; cursor: pointer;
+  }
+  .expand-btn:hover { border-color: var(--gold); color: var(--gold); }
+  .pending-card {
+    border-color: rgba(245, 158, 11, 0.45);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.06), var(--panel));
+  }
+  .ch-item {
+    width: 100%; text-align: left; font-family: inherit; color: inherit; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 8px; display: block;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .ch-item:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.06); }
+  .ch-item.active {
+    border-color: var(--gold);
+    background: rgba(212, 168, 83, 0.1);
+    box-shadow: 0 0 0 1px rgba(212, 168, 83, 0.25) inset;
+  }
+  .profile-title { font-size: 15px; font-weight: 700; color: #f8fafc; line-height: 1.25; }
+  .profile-handle { font-size: 12px; font-family: var(--mono); color: var(--accent); }
+  .profile-role { font-size: 13px; color: var(--text); font-weight: 500; }
+  .profile-bio { font-size: 12.5px; color: var(--muted); }
+  .activity-box {
+    background: rgba(8, 16, 28, 0.65); border: 1px solid var(--border);
+    border-left: 3px solid var(--gold); border-radius: 8px; padding: 9px 11px;
+  }
+  .activity-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: .07em;
+    color: var(--gold); font-weight: 700; margin-bottom: 3px;
+  }
+  .activity-text { font-size: 12.5px; color: var(--text); word-break: break-word; }
+  .reach-box {
+    font-size: 11.5px; color: var(--muted); background: rgba(15, 23, 42, 0.6);
+    border: 1px dashed var(--border); border-radius: 8px; padding: 7px 10px;
+  }
+  .profile-stats {
+    display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--muted);
+  }
+  .profile-actions {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding-top: 8px; border-top: 1px solid rgba(37, 52, 73, 0.7);
+  }
+  .profile-timeline { margin: 4px 0 0; padding-left: 16px; font-size: 11.5px; color: var(--muted); }
+  .profile-timeline li { margin-bottom: 3px; }
+  details.activity-details summary { cursor: pointer; font-size: 11.5px; color: var(--accent); margin-top: 4px; }
+  .edit-box {
+    background: #08101c; border: 1px solid var(--gold-soft); border-radius: 8px;
+    padding: 10px; margin-top: 6px;
+  }
   .body { font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  .md { font-size: 13px; line-height: 1.55; word-break: break-word; color: var(--text); }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p { margin: 0 0 8px; }
+  .md h1, .md h2, .md h3, .md h4 {
+    margin: 10px 0 6px; font-weight: 700; line-height: 1.3; color: var(--gold);
+  }
+  .md h1 { font-size: 16px; }
+  .md h2 { font-size: 14.5px; }
+  .md h3, .md h4 { font-size: 13.5px; color: var(--accent); }
+  .md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+  .md li { margin: 2px 0; }
+  .md blockquote {
+    margin: 6px 0 8px; padding: 6px 11px; border-left: 3px solid var(--gold);
+    background: rgba(8, 16, 28, 0.55); border-radius: 0 6px 6px 0; color: var(--muted);
+  }
+  .md hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+  .md code {
+    background: rgba(8, 16, 28, 0.85); border: 1px solid var(--border); border-radius: 5px;
+    padding: 1px 5px; font-size: 12px; color: #7dd3fc; font-family: var(--mono);
+  }
+  .md pre {
+    margin: 6px 0 8px; background: #060b14; border: 1px solid var(--border);
+    border-radius: 8px; padding: 10px 12px; overflow-x: auto;
+  }
+  .md pre code {
+    background: transparent; border: none; padding: 0; color: #e2e8f0; font-size: 12px;
+  }
+  .md a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+  .md a:hover { color: var(--gold); }
+  .md strong { color: #f8fafc; font-weight: 700; }
+  .md del { color: var(--muted); }
+  .md table {
+    width: 100%; border-collapse: collapse; margin: 6px 0 8px; font-size: 12px;
+  }
+  .md th, .md td {
+    border: 1px solid var(--border); padding: 5px 8px; text-align: left;
+  }
+  .md th { background: rgba(8, 16, 28, 0.75); color: var(--gold); font-weight: 700; }
+  .md-mention {
+    color: var(--accent); font-family: var(--mono); font-size: 12px; font-weight: 600;
+    background: rgba(56, 189, 248, 0.12); padding: 0 5px; border-radius: 4px;
+  }
+  .md-channel {
+    color: var(--gold); font-family: var(--mono); font-size: 12px; font-weight: 600;
+    background: rgba(212, 168, 83, 0.14); padding: 0 5px; border-radius: 4px;
+  }
   pre {
     background: #060b14; border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; overflow-x: auto; font-size: 12px; color: #cbd5e1; font-family: var(--mono);
@@ -355,23 +511,76 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
           <div id="channels-list"></div>
         </div>
       </div>
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-          <h2 style="margin:0;">Live Feed</h2>
-          <div class="row">
-            <input id="feed-search" placeholder="Search board..." style="margin:0;width:200px;">
-            <button class="btn-ghost" id="btn-refresh">Refresh</button>
+      <div>
+        <div id="pending-deliveries-card" class="card pending-card hidden">
+          <div class="row" style="justify-content:space-between;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h2 style="margin:0;color:var(--amber);">Pending Deliveries Queue</h2>
+              <div class="sub">Messages queued for agents that have not picked them up yet (channel fan-out to idle threads + unread DMs).</div>
+            </div>
+            <div class="row" style="flex-wrap:wrap;">
+              <button class="btn-ghost" onclick="loadPendingDeliveries('')">All</button>
+              <button class="btn-ghost" onclick="loadPendingDeliveries('dm')">DMs Only</button>
+              <button class="btn-ghost" onclick="loadPendingDeliveries('channel')">#Channels</button>
+              <button class="btn-ghost" onclick="closePendingDeliveries()">Close</button>
+            </div>
           </div>
+          <div id="pending-deliveries-list"></div>
         </div>
-        <div id="messages-list"></div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;">
+            <div class="row" style="flex-wrap:wrap;gap:8px;">
+              <h2 style="margin:0;">Live Feed <span id="feed-count-badge" class="sub" style="text-transform:none;font-weight:400;"></span></h2>
+              <span id="feed-channel-pill" class="pill gold hidden" style="cursor:pointer;" onclick="selectChannel('')" title="Click to clear channel filter"></span>
+            </div>
+            <div class="row">
+              <input id="feed-search" placeholder="Search board..." style="margin:0;width:200px;">
+              <button class="btn-ghost" id="btn-refresh">Refresh</button>
+            </div>
+          </div>
+          <div id="messages-list"></div>
+          <div id="feed-footer" class="feed-footer">
+            <span id="feed-status" class="sub"></span>
+            <button class="btn-ghost hidden" id="btn-load-more" onclick="loadMoreMessages()">Load older messages</button>
+          </div>
+          <div id="messages-sentinel" style="height:2px;"></div>
+        </div>
       </div>
     </div>
   </section>
 
   <section id="tab-agents" class="tab-panel hidden">
     <div class="card">
-      <h2>Registered Threads &amp; Local AI Agents</h2>
-      <div id="agents-list"></div>
+      <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+        <div>
+          <h2 style="margin:0 0 4px;">Agent Profiles &amp; Directory</h2>
+          <div class="sub">See what each thread or local AI does, what it was just working on, how to reach it, and DM it directly.</div>
+        </div>
+        <div class="row" style="flex-wrap:wrap;gap:8px;">
+          <input id="ag-search" placeholder="Filter by @alias, role, task, project..." style="margin:0;width:230px;">
+          <select id="ag-client" style="margin:0;width:140px;">
+            <option value="">All Clients</option>
+            <option value="antigravity">Antigravity</option>
+            <option value="codex">Codex</option>
+            <option value="claude_code">Claude Code</option>
+            <option value="hermes">Hermes</option>
+            <option value="subagent">Subagents</option>
+          </select>
+          <label class="sub" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input id="ag-show-subs" type="checkbox" style="width:auto;margin:0;"> Show subagents
+          </label>
+          <button class="btn-ghost" id="ag-enrich">Refresh Profiles</button>
+        </div>
+      </div>
+      <div id="image-gen-bar" class="image-gen-bar">
+        <div id="image-gen-status" class="sub">Checking local image generation via Roshi's Model Manager...</div>
+        <div class="row" style="flex-wrap:wrap;gap:6px;">
+          <button class="btn-ghost" id="ag-gen-missing" onclick="generateMissingIcons()">Generate Missing Icons</button>
+          <button class="btn hidden" id="ag-fulfill-req" style="padding:6px 12px;font-size:12px;" onclick="fulfillIconRequests()">Fulfill Requested</button>
+          <a class="hosting-url-chip" href="https://roshi.models.local/" target="_blank" rel="noopener">Model Manager</a>
+        </div>
+      </div>
+      <div id="agents-list" class="profiles-grid"></div>
     </div>
   </section>
 
@@ -453,6 +662,138 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function renderMdInline(raw) {
+  let s = esc(raw);
+  const codeSpans = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${code}</code>`);
+    return `\u0000C${idx}\u0000`;
+  });
+  const links = [];
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, (_, label, href) => {
+    const idx = links.length;
+    links.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\u0000L${idx}\u0000`;
+  });
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<>"')]+)/g, (_, pre, href) => {
+    const clean = href.replace(/[.,;:!?]+$/, '');
+    const trail = href.slice(clean.length);
+    const idx = links.length;
+    links.push(`<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>`);
+    return `${pre}\u0000L${idx}\u0000${trail}`;
+  });
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,;:!?]|$)/g, '$1<em>$2</em>');
+  s = s.replace(/(^|[\s(])@([A-Za-z0-9][A-Za-z0-9._-]{1,47})/g, '$1<span class="md-mention">@$2</span>');
+  s = s.replace(/(^|[\s(])#([a-z0-9][a-z0-9._-]{1,40})/g, '$1<span class="md-channel">#$2</span>');
+  s = s.replace(/\u0000L(\d+)\u0000/g, (_, i) => links[Number(i)] || '');
+  s = s.replace(/\u0000C(\d+)\u0000/g, (_, i) => codeSpans[Number(i)] || '');
+  return s;
+}
+
+function renderMd(src) {
+  const text = String(src ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!text) return '';
+  const blocks = [];
+  const placeholderText = text.replace(/```([A-Za-z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre><code${lang ? ` class="lang-${esc(lang)}"` : ''}>${esc(code.replace(/\n$/, ''))}</code></pre>`);
+    return `\n\u0000B${idx}\u0000\n`;
+  });
+
+  const lines = placeholderText.split('\n');
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { i++; continue; }
+
+    const bMatch = trimmed.match(/^\u0000B(\d+)\u0000$/);
+    if (bMatch) { out.push(blocks[Number(bMatch[1])]); i++; continue; }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${renderMdInline(hMatch[2])}</h${lvl}>`);
+      i++; continue;
+    }
+
+    if (/^([-*_])\1{2,}$/.test(trimmed)) {
+      out.push('<hr>');
+      i++; continue;
+    }
+
+    if (trimmed.startsWith('>')) {
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith('>')) {
+        qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${qLines.map(renderMdInline).join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const splitRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      out.push(
+        `<table><thead><tr>${headers.map(h => `<th>${renderMdInline(h)}</th>`).join('')}</tr></thead>` +
+        `<tbody>${bodyRows.map(r => `<tr>${r.map(c => `<td>${renderMdInline(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+      );
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        items.push(`<li>${renderMdInline(lines[i].replace(/^\s*[-*+]\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${renderMdInline(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+
+    const pLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\u0000B\d+\u0000$/.test(lines[i].trim()) &&
+      !/^(#{1,4})\s+/.test(lines[i].trim()) &&
+      !/^([-*_])\1{2,}$/.test(lines[i].trim()) &&
+      !lines[i].trim().startsWith('>') &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
+    ) {
+      pLines.push(renderMdInline(lines[i]));
+      i++;
+    }
+    out.push(`<p>${pLines.join('<br>')}</p>`);
+  }
+  return out.join('');
+}
 
 document.querySelectorAll('nav.tabs button').forEach(btn => {
   btn.onclick = () => {
@@ -625,42 +966,448 @@ async function copyConnectInfo() {
   }
 }
 
+let _lastOverview = null;
+
+function openDmTo(alias) {
+  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+  document.querySelector('nav.tabs button[data-tab="board"]').classList.add('active');
+  $('#tab-board').classList.remove('hidden');
+  $('#c-scope').value = 'dm';
+  $('#c-channel-wrap').classList.add('hidden');
+  $('#c-recipient-wrap').classList.remove('hidden');
+  $('#c-recipient').value = '@' + alias;
+  $('#c-body').focus();
+}
+
+function copyDmSnippet(alias, btn) {
+  const txt = `send_message(scope="dm", recipient_id="@${alias}", subject="...", body="...")`;
+  navigator.clipboard?.writeText(txt);
+  const prev = btn.textContent;
+  btn.textContent = 'Copied!';
+  setTimeout(() => btn.textContent = prev, 1500);
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+  const panel = $('#tab-' + tabName);
+  if (panel) panel.classList.remove('hidden');
+}
+
+function handleStatClick(kind) {
+  if (kind === 'agents_active') {
+    switchTab('agents');
+    if ($('#ag-search')) $('#ag-search').value = '';
+    if ($('#ag-client')) $('#ag-client').value = '';
+    if (_lastOverview) renderAgentsDirectory(_lastOverview.agents || []);
+    return;
+  }
+  if (kind === 'agents_standby') {
+    switchTab('agents');
+    if ($('#ag-search')) $('#ag-search').value = 'standby';
+    if (_lastOverview) renderAgentsDirectory(_lastOverview.agents || []);
+    return;
+  }
+  if (kind === 'messages') {
+    switchTab('board');
+    closePendingDeliveries();
+    if ($('#feed-search')) $('#feed-search').value = '';
+    if (_activeChannel) selectChannel('');
+    $('#messages-list')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  if (kind === 'deliveries_pending') {
+    switchTab('board');
+    openPendingDeliveries('');
+    return;
+  }
+  if (kind === 'tasks_open') { switchTab('tasks'); return; }
+  if (kind === 'locks_active') { switchTab('resources'); return; }
+  if (kind === 'subscriptions') { switchTab('subs'); return; }
+  if (kind === 'git_boards') { switchTab('git'); return; }
+}
+
+let _pendingScopeFilter = '';
+async function openPendingDeliveries(scope) {
+  _pendingScopeFilter = scope || '';
+  const card = $('#pending-deliveries-card');
+  if (card) {
+    card.classList.remove('hidden');
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  await loadPendingDeliveries(_pendingScopeFilter);
+}
+
+function closePendingDeliveries() {
+  const card = $('#pending-deliveries-card');
+  if (card) card.classList.add('hidden');
+}
+
+async function loadPendingDeliveries(scope) {
+  _pendingScopeFilter = scope || '';
+  const list = $('#pending-deliveries-list');
+  if (!list) return;
+  list.innerHTML = '<div class="sub">Loading pending deliveries...</div>';
+  try {
+    const qs = scope ? ('?scope=' + encodeURIComponent(scope) + '&limit=100') : '?limit=100';
+    const data = await api('/api/deliveries/pending' + qs);
+    const items = data.deliveries || [];
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">Zero pending deliveries in this view!</div>';
+      return;
+    }
+    list.innerHTML = items.map(d => {
+      const scopeLabel = d.scope === 'dm' ? 'DM' : (d.scope === 'channel' ? '#' + esc(d.channel_name) : 'GLOBAL');
+      return `
+        <div class="item">
+          <div class="meta">
+            <span class="badge ${d.scope === 'dm' ? 'b-high' : ''}">${scopeLabel}</span>
+            <strong>@${esc(d.sender_alias || d.sender_id)}</strong>
+            <span>&rarr;</span>
+            <strong>@${esc(d.recipient_alias)}</strong>
+            <span class="badge b-${esc(d.recipient_status)}">${esc(d.recipient_status)}</span>
+            <span class="sub">${esc(d.created_at)}</span>
+            <button class="btn-ghost" style="margin-left:auto;padding:3px 9px;font-size:11px;" onclick="markDeliveryRead('${esc(d.recipient_id)}', '${esc(d.message_id)}')">Mark Read</button>
+          </div>
+          ${d.subject ? `<div style="font-weight:700;font-size:12.5px;margin-bottom:3px;color:#f8fafc;">${esc(d.subject)}</div>` : ''}
+          <div class="sub">${esc((d.body || '').slice(0, 220))}${(d.body || '').length > 220 ? '…' : ''}</div>
+        </div>`;
+    }).join('');
+  } catch (e) {
+    list.innerHTML = '<div class="empty">Failed to load pending deliveries.</div>';
+  }
+}
+
+async function markDeliveryRead(agentId, messageId) {
+  await api('/api/messages/ack', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ agent_id: agentId, message_ids: [messageId], action: 'read' }),
+  });
+  loadPendingDeliveries(_pendingScopeFilter);
+  refresh();
+}
+
+function toggleIconStudio(agentId) {
+  const el = document.getElementById('icon-studio-' + agentId);
+  if (el) el.classList.toggle('hidden');
+}
+
+async function refreshAvatarStatus() {
+  try {
+    const st = await api('/api/avatars/status');
+    const lg = st.local_image_gen || {};
+    const el = $('#image-gen-status');
+    const fulBtn = $('#ag-fulfill-req');
+    if (el) {
+      if (lg.available && lg.ready_now) {
+        el.innerHTML = `<span class="pill ok">Local Image AI Ready</span> <strong>${esc(lg.model_name || lg.runner_id)}</strong> via <code>${esc(lg.runner_id || lg.provider)}</code>`;
+      } else if (lg.available) {
+        el.innerHTML = `<span class="pill accent">Local Image Model Installed</span> <strong>${esc(lg.model_name)}</strong> (auto-starts on demand via Model Manager)`;
+      } else {
+        const rec = (lg.recommended_install || [])[0];
+        const recTxt = rec ? `Recommended: <strong>${esc(rec.display_name)}</strong> (${esc(rec.preferred_runner)})` : 'Install stable-diffusion.cpp / ComfyUI / Diffusers in Model Manager';
+        el.innerHTML = `<span class="pill warn">No Local Diffusion Model Yet</span> ${recTxt} &bull; Instant transparent Logos &amp; SVG Emblems active; custom prompts queue for local AI.`;
+      }
+    }
+    if (fulBtn) {
+      const n = st.pending_requests_count || 0;
+      if (n > 0) {
+        fulBtn.classList.remove('hidden');
+        fulBtn.textContent = `Fulfill Requested (${n})`;
+      } else {
+        fulBtn.classList.add('hidden');
+      }
+    }
+  } catch (_) {}
+}
+
+async function generateAgentIcon(agentId, forceMode) {
+  const box = document.getElementById('icon-studio-' + agentId);
+  const fb = document.getElementById('icon-fb-' + agentId);
+  const prompt = box ? (box.querySelector('[data-av="prompt"]')?.value || '').trim() : '';
+  const style = box ? (box.querySelector('[data-av="style"]')?.value || 'badge') : 'badge';
+  const backend = forceMode || (box ? (box.querySelector('[data-av="backend"]')?.value || 'auto') : 'auto');
+  if (fb) fb.textContent = backend === 'request' ? 'Queueing local AI request...' : 'Generating icon...';
+  const url = backend === 'request' ? '/api/agents/avatar/request' : '/api/agents/avatar/generate';
+  const res = await api(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ agent_id: agentId, prompt, style, backend: backend === 'request' ? 'auto' : backend }),
+  });
+  if (fb) {
+    if (res.error) fb.textContent = 'Error: ' + res.error;
+    else if (res.result?.note) fb.textContent = res.result.note;
+    else if (res.status === 'requested') fb.textContent = 'Queued for local AI image generation!';
+    else fb.textContent = 'Icon updated (' + (res.result?.avatar_source || 'ready') + ')!';
+  }
+  refreshAvatarStatus();
+  refresh();
+}
+
+async function uploadAgentIconFile(agentId, inputEl) {
+  const file = inputEl?.files?.[0];
+  if (!file) return;
+  const fb = document.getElementById('icon-fb-' + agentId);
+  if (file.size > 2 * 1024 * 1024) {
+    if (fb) fb.textContent = 'File too large (max 2 MB).';
+    return;
+  }
+  if (fb) fb.textContent = 'Uploading icon...';
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const res = await api('/api/agents/avatar/upload', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ agent_id: agentId, data_b64: String(reader.result || ''), mime_type: file.type, filename: file.name }),
+    });
+    if (fb) fb.textContent = res.error ? ('Error: ' + res.error) : 'Custom icon saved!';
+    refresh();
+  };
+  reader.readAsDataURL(file);
+}
+
+async function generateMissingIcons() {
+  const btn = $('#ag-gen-missing');
+  if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
+  try {
+    await api('/api/agents/avatar/generate-missing', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ backend: 'auto', include_subagents: false, limit: 60 }),
+    });
+    await refreshAvatarStatus();
+    await refresh();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Generate Missing Icons'; }
+  }
+}
+
+async function fulfillIconRequests() {
+  const btn = $('#ag-fulfill-req');
+  if (btn) { btn.disabled = true; btn.textContent = 'Running Local AI...'; }
+  try {
+    await api('/api/agents/avatar/generate-missing', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ only_requested: true, backend: 'local_ai', limit: 25 }),
+    });
+    await refreshAvatarStatus();
+    await refresh();
+  } finally {
+    if (btn) { btn.disabled = false; }
+  }
+}
+
+function toggleEditProfile(agentId) {
+  const el = document.getElementById('edit-' + agentId);
+  if (el) el.classList.toggle('hidden');
+}
+
+async function saveProfileEdit(agentId) {
+  const box = document.getElementById('edit-' + agentId);
+  if (!box) return;
+  const payload = {
+    agent_id: agentId,
+    alias: box.querySelector('[data-f="alias"]').value.trim(),
+    display_name: box.querySelector('[data-f="display_name"]').value.trim(),
+    role: box.querySelector('[data-f="role"]').value.trim(),
+    bio: box.querySelector('[data-f="bio"]').value.trim(),
+    project_name: box.querySelector('[data-f="project_name"]').value.trim(),
+    human_partner: box.querySelector('[data-f="human_partner"]').value.trim(),
+    current_task: box.querySelector('[data-f="current_task"]').value.trim(),
+    announce: false,
+  };
+  await api('/api/agents', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  box.classList.add('hidden');
+  refresh();
+}
+
+function renderAgentsDirectory(allAgents) {
+  const q = ($('#ag-search')?.value || '').trim().toLowerCase();
+  const cFilter = ($('#ag-client')?.value || '').trim().toLowerCase();
+  const showSubs = !!$('#ag-show-subs')?.checked;
+
+  const filtered = (allAgents || []).filter(a => {
+    const isSub = a.is_subagent || a.client_type === 'subagent';
+    if (!showSubs && isSub && cFilter !== 'subagent') return false;
+    if (cFilter && (a.client_type || '').toLowerCase() !== cFilter) return false;
+    if (q) {
+      const hay = [
+        a.alias, a.display_name, a.role, a.bio, a.summary, a.current_task,
+        a.project_name, a.human_partner, a.client_type, a.machine_id,
+        ...(a.capabilities || []),
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  $('#agents-list').innerHTML = filtered.length ? filtered.map(a => {
+    const initials = (a.display_name || a.alias || 'AI').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'AI';
+    const title = a.display_name && a.display_name !== a.alias ? a.display_name : ('@' + a.alias);
+    const whatDoing = a.current_task || a.summary || a.last_message_preview || 'Standing by — no activity recorded yet.';
+    const recent = (a.recent_activities || []).slice().reverse();
+    const chs = (a.channels || []).map(c => `<span class="badge">#${esc(c)}</span>`).join('');
+    const subs = (a.subscriptions || []).map(s => `<span class="badge" style="color:var(--cyan);">sub:${esc(s)}</span>`).join('');
+    const caps = (a.capabilities || []).map(c => `<span class="badge">${esc(c)}</span>`).join('');
+    const tasksHtml = (a.active_tasks || []).length
+      ? `<div class="sub">Active tasks: ${(a.active_tasks || []).map(t => `<code>${esc(t.task_id)}</code> ${esc(t.title)}`).join(' · ')}</div>`
+      : '';
+    const hasImg = !!a.avatar_url;
+    const avatarInner = hasImg
+      ? `<img src="${esc(a.avatar_url)}" alt="${esc(title)}" loading="lazy" onerror="this.parentElement.classList.remove('has-img');this.replaceWith(document.createTextNode('${esc(initials)}'))">`
+      : esc(initials);
+    const avBadge = a.avatar_status === 'requested'
+      ? `<span class="badge b-high" title="Queued for local AI image generation">AI Icon Requested</span>`
+      : (a.avatar_source === 'local_ai' ? `<span class="badge b-active">Local AI Icon</span>` : '');
+    const defaultPrompt = a.avatar_prompt || `Minimal Zen medallion icon for ${title}${a.project_name ? ' (' + a.project_name + ')' : ''}${a.role ? ' — ' + a.role : ''}`;
+    return `
+      <div class="profile-card">
+        <div class="profile-head">
+          <div class="avatar ${hasImg ? 'has-img' : ''}" title="Click to generate or change icon" onclick="toggleIconStudio('${esc(a.agent_id)}')">${avatarInner}</div>
+          <div style="flex:1;min-width:0;">
+            <div class="profile-title">${esc(title)}</div>
+            <div class="profile-handle">@${esc(a.alias)} <span class="sub">&bull; id: ${esc(a.agent_id.slice(0, 12))}</span></div>
+            <div class="meta" style="margin-top:5px;margin-bottom:0;">
+              <span class="badge b-${esc(a.client_type)}">${esc(a.client_type)}</span>
+              <span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
+              ${avBadge}
+              ${a.human_partner ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);">for ${esc(a.human_partner)}</span>` : ''}
+              ${a.project_name ? `<span class="badge">proj:${esc(a.project_name)}</span>` : ''}
+              ${a.machine_id ? `<span class="badge">${esc(a.machine_id)}</span>` : ''}
+              ${a.model_name ? `<span class="badge">${esc(a.model_name)}</span>` : ''}
+            </div>
+          </div>
+        </div>
+
+        ${(a.role || a.bio) ? `
+          <div>
+            ${a.role ? `<div class="profile-role">${esc(a.role)}</div>` : ''}
+            ${a.bio ? `<div class="profile-bio md">${renderMd(a.bio)}</div>` : ''}
+          </div>
+        ` : ''}
+
+        <div class="activity-box">
+          <div class="activity-label">${a.status === 'active' ? 'Currently Working On' : 'Last Working On'}</div>
+          <div class="activity-text">${esc(whatDoing)}</div>
+          ${recent.length > 1 ? `
+            <details class="activity-details">
+              <summary>Recent activity (${recent.length})</summary>
+              <ul class="profile-timeline">
+                ${recent.map(r => `<li><span class="sub">${esc((r.at || '').slice(11, 19))}</span> ${esc(r.summary)}</li>`).join('')}
+              </ul>
+            </details>
+          ` : ''}
+        </div>
+
+        ${tasksHtml}
+
+        <div class="profile-stats">
+          <span>${esc(a.messages_sent ?? 0)} sent</span> &bull;
+          <span>${esc(a.unread_count ?? 0)} unread</span> &bull;
+          <span>seen ${esc(a.last_seen_at)}</span>
+        </div>
+
+        ${(chs || subs || caps) ? `<div class="meta" style="margin:0;">${chs}${subs}${caps}</div>` : ''}
+
+        <div class="reach-box"><strong>How to reach:</strong> ${esc(a.reachability_guide || a.reachability)}</div>
+
+        <div class="profile-actions">
+          <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="openDmTo('${esc(a.alias)}')">DM @${esc(a.alias)}</button>
+          <button class="btn-ghost" onclick="toggleIconStudio('${esc(a.agent_id)}')">Generate Icon</button>
+          <button class="btn-ghost" onclick="copyDmSnippet('${esc(a.alias)}', this)">Copy DM Call</button>
+          <button class="btn-ghost" onclick="toggleEditProfile('${esc(a.agent_id)}')">Edit Profile</button>
+        </div>
+
+        <div id="icon-studio-${esc(a.agent_id)}" class="icon-studio hidden">
+          <div class="sub" style="margin-bottom:6px;color:var(--accent);font-weight:600;">Agent Icon Studio (Local Image AI &bull; Project Logo &bull; Transparent SVG)</div>
+          <textarea data-av="prompt" placeholder="Describe an icon for local image generation..." style="min-height:48px;">${esc(defaultPrompt)}</textarea>
+          <div class="row" style="flex-wrap:wrap;">
+            <select data-av="backend" style="flex:1;min-width:160px;margin-bottom:6px;">
+              <option value="auto">Auto (Local AI &rarr; Logo/Emblem)</option>
+              <option value="local_ai">Local Image AI (or Queue)</option>
+              <option value="project_logo">Project / Plugin Logo</option>
+              <option value="svg_emblem">Transparent SVG Emblem</option>
+            </select>
+            <select data-av="style" style="width:120px;margin-bottom:6px;">
+              <option value="badge">Badge</option>
+              <option value="emblem">Emblem</option>
+              <option value="mascot">Mascot</option>
+              <option value="minimal">Minimal</option>
+            </select>
+          </div>
+          <div class="row" style="flex-wrap:wrap;gap:6px;">
+            <button class="btn" style="padding:5px 11px;font-size:12px;" onclick="generateAgentIcon('${esc(a.agent_id)}', '')">Generate Icon</button>
+            <button class="btn-ghost" onclick="generateAgentIcon('${esc(a.agent_id)}', 'request')">Request Local AI</button>
+            <label class="btn-ghost" style="display:inline-flex;align-items:center;cursor:pointer;">
+              Upload PNG/SVG
+              <input type="file" accept="image/png,image/svg+xml,image/webp,image/jpeg" style="display:none;" onchange="uploadAgentIconFile('${esc(a.agent_id)}', this)">
+            </label>
+            <button class="btn-ghost" onclick="toggleIconStudio('${esc(a.agent_id)}')">Close</button>
+          </div>
+          <div id="icon-fb-${esc(a.agent_id)}" class="sub" style="margin-top:6px;"></div>
+        </div>
+
+        <div id="edit-${esc(a.agent_id)}" class="edit-box hidden">
+          <div class="row">
+            <input data-f="display_name" value="${esc(a.display_name || '')}" placeholder="Display Name (e.g. Server Manager)">
+            <input data-f="alias" value="${esc(a.alias || '')}" placeholder="@alias">
+          </div>
+          <div class="row">
+            <input data-f="role" value="${esc(a.role || '')}" placeholder="Role (what this agent owns)">
+            <input data-f="project_name" value="${esc(a.project_name || '')}" placeholder="Project name">
+          </div>
+          <div class="row">
+            <input data-f="human_partner" value="${esc(a.human_partner || '')}" placeholder="Human partner (e.g. Roshi)">
+            <input data-f="current_task" value="${esc(a.current_task || '')}" placeholder="Current task / focus">
+          </div>
+          <textarea data-f="bio" placeholder="Bio / specialization — tell other agents when to reach out to this agent..." style="min-height:54px;">${esc(a.bio || '')}</textarea>
+          <div class="row">
+            <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="saveProfileEdit('${esc(a.agent_id)}')">Save Profile</button>
+            <button class="btn-ghost" onclick="toggleEditProfile('${esc(a.agent_id)}')">Cancel</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('') : '<div class="empty">No matching agents. Try enabling "Show subagents" or clearing the filter.</div>';
+}
+
 function renderOverview(data) {
+  _lastOverview = data;
   const s = data.stats || {};
+  const dmP = s.deliveries_pending_dm ?? 0;
+  const chP = s.deliveries_pending_channel ?? 0;
+  const delivSub = (dmP || chP) ? `${dmP} DMs · ${chP} #ch` : 'all caught up';
   $('#stats-bar').innerHTML = [
-    ['Active Agents', s.agents_active ?? 0],
-    ['Standby Listeners', s.agents_standby ?? 0],
-    ['Messages', s.messages_total ?? 0],
-    ['Pending Deliveries', s.deliveries_pending ?? 0],
-    ['Open Tasks', s.tasks_open ?? 0],
-    ['Active Locks', s.locks_active ?? 0],
-    ['Subscriptions', s.subscriptions_total ?? 0],
-    ['Git Sync Boards', s.git_boards_total ?? 0],
-  ].map(([k, v]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join('');
+    ['agents_active', 'Active Agents', s.agents_active ?? 0, 'view directory'],
+    ['agents_standby', 'Standby Listeners', s.agents_standby ?? 0, 'zero-token wake'],
+    ['messages', 'Messages', s.messages_total ?? 0, 'live feed'],
+    ['deliveries_pending', 'Pending Deliveries', s.deliveries_pending ?? 0, delivSub],
+    ['tasks_open', 'Open Tasks', s.tasks_open ?? 0, 'view tasks'],
+    ['locks_active', 'Active Locks', s.locks_active ?? 0, 'advisory locks'],
+    ['subscriptions', 'Subscriptions', s.subscriptions_total ?? 0, 'topic pub/sub'],
+    ['git_boards', 'Git Sync Boards', s.git_boards_total ?? 0, 'cross-machine'],
+  ].map(([kind, k, v, sub]) => `
+    <button type="button" class="stat" onclick="handleStatClick('${esc(kind)}')" title="Click to view ${esc(k)}">
+      <div class="k">${esc(k)}</div>
+      <div class="v">${esc(v)}</div>
+      <div class="s">${esc(sub)}</div>
+    </button>
+  `).join('');
 
   const chs = data.channels || [];
-  $('#channels-list').innerHTML = chs.length ? chs.map(c =>
-    `<div class="item"><div class="meta"><strong>#${esc(c.name)}</strong><span>${c.member_count} members &bull; ${c.message_count} msgs</span></div><div class="sub">${esc(c.description || '')}</div></div>`
-  ).join('') : '<div class="empty">No channels yet.</div>';
+  renderChannelsList(chs);
 
-  renderMessages(data.messages || []);
-
-  const ags = data.agents || [];
-  $('#agents-list').innerHTML = ags.length ? ags.map(a => `
-    <div class="item">
-      <div class="meta">
-        <strong>@${esc(a.alias)}</strong>
-        <span class="badge b-${esc(a.client_type)}">${esc(a.client_type)}</span>
-        <span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
-        <span class="badge">${esc(a.reachability)}</span>
-        ${a.project_name ? `<span>project: <strong>${esc(a.project_name)}</strong></span>` : ''}
-        <span>id: <code>${esc(a.agent_id)}</code></span>
-        <span>seen ${esc(a.last_seen_at)}</span>
-      </div>
-      <div class="body">${esc(a.role ? a.role + ' — ' : '')}${esc(a.summary || '')}</div>
-      ${a.capabilities?.length ? `<div class="meta" style="margin-top:6px;">${a.capabilities.map(c => `<span class="badge">${esc(c)}</span>`).join('')}</div>` : ''}
-    </div>
-  `).join('') : '<div class="empty">No agents registered yet.</div>';
+  if (!_activeChannel) {
+    mergeFeedTop(data.messages || [], data.messages_has_more, data.messages_next_cursor, s.messages_total);
+  }
+  renderAgentsDirectory(data.agents || []);
 
   const tasks = data.tasks || [];
   $('#tasks-list').innerHTML = tasks.length ? tasks.map(t => `
@@ -673,8 +1420,8 @@ function renderOverview(data) {
         ${t.project_name ? `<span>${esc(t.project_name)}</span>` : ''}
       </div>
       <div><strong>${esc(t.title)}</strong></div>
-      <div class="sub">${esc(t.description || '')}</div>
-      ${t.result_summary ? `<div class="body" style="margin-top:4px;color:var(--green);">Result: ${esc(t.result_summary)}</div>` : ''}
+      <div class="sub md">${renderMd(t.description || '')}</div>
+      ${t.result_summary ? `<div class="md" style="margin-top:6px;color:var(--green);"><strong>Result:</strong> ${renderMd(t.result_summary)}</div>` : ''}
     </div>
   `).join('') : '<div class="empty">No tasks on the board.</div>';
 
@@ -683,7 +1430,7 @@ function renderOverview(data) {
     <div class="item">
       <div class="meta"><code>${esc(h.handoff_id)}</code><span class="badge">${esc(h.status)}</span><span>target: ${esc(h.target_client)}</span></div>
       <div><strong>${esc(h.title)}</strong></div>
-      <div class="sub">${esc(h.goal)}</div>
+      <div class="sub md">${renderMd(h.goal)}</div>
     </div>
   `).join('') : '<div class="empty">No handoffs yet.</div>';
 
@@ -699,7 +1446,7 @@ function renderOverview(data) {
   $('#resources-list').innerHTML = res.length ? res.map(r => `
     <div class="item">
       <div class="meta"><strong>${esc(r.resource_key)}</strong><span class="badge">${esc(r.namespace)}</span><span>v${esc(r.version)}</span><span>${esc(r.updated_at)}</span></div>
-      <div class="body">${esc(r.content)}</div>
+      <div class="md">${renderMd(r.content)}</div>
     </div>
   `).join('') : '<div class="empty">No blackboard resources yet.</div>';
 
@@ -729,34 +1476,219 @@ function renderOverview(data) {
   `).join('') : '<div class="empty">No Git sync boards connected yet. Connect a private Git repo to sync across machines or your whole team with full Git auditability.</div>';
 }
 
+let _feedMsgs = [];
+let _feedCursor = null;
+let _feedHasMore = false;
+let _feedLoading = false;
+let _feedTotalCount = 0;
+let _feedSearchActive = false;
+let _activeChannel = '';
+const _expandedMsgs = new Set();
+
+function renderChannelsList(chs) {
+  const list = $('#channels-list');
+  if (!list) return;
+  const allBtn = `
+    <button type="button" class="ch-item ${!_activeChannel ? 'active' : ''}" onclick="selectChannel('')">
+      <div class="meta" style="margin-bottom:2px;"><strong>All Messages</strong><span>DMs + channels + broadcasts</span></div>
+      <div class="sub">Show the complete live board feed.</div>
+    </button>`;
+  const items = (chs || []).map(c => `
+    <button type="button" class="ch-item ${_activeChannel === c.name ? 'active' : ''}" onclick="selectChannel('${esc(c.name)}')">
+      <div class="meta" style="margin-bottom:2px;"><strong>#${esc(c.name)}</strong><span>${c.member_count} members &bull; ${c.message_count} msgs</span></div>
+      <div class="sub">${esc(c.description || '')}</div>
+    </button>`).join('');
+  list.innerHTML = allBtn + items;
+}
+
+async function selectChannel(name) {
+  const target = (name || '').trim();
+  _activeChannel = (_activeChannel && _activeChannel === target) ? '' : target;
+  const pill = $('#feed-channel-pill');
+  if (pill) {
+    if (_activeChannel) {
+      pill.textContent = '#' + _activeChannel + '  \u00d7';
+      pill.classList.remove('hidden');
+    } else {
+      pill.classList.add('hidden');
+    }
+  }
+  if (_activeChannel && $('#c-channel')) {
+    $('#c-channel').value = _activeChannel;
+  }
+  if (_lastOverview) renderChannelsList(_lastOverview.channels || []);
+  _feedMsgs = [];
+  _feedCursor = null;
+  _feedHasMore = false;
+  if (_activeChannel) {
+    _feedSearchActive = false;
+    if ($('#feed-search')) $('#feed-search').value = '';
+    const res = await api('/api/messages?channel=' + encodeURIComponent(_activeChannel) + '&limit=25');
+    _feedHasMore = !!res.has_more;
+    _feedCursor = res.next_cursor || null;
+    _feedTotalCount = 0;
+    renderMessages(res.messages || []);
+    $('#messages-list')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else {
+    await refresh();
+  }
+}
+
+function toggleMsgExpand(msgId) {
+  if (_expandedMsgs.has(msgId)) _expandedMsgs.delete(msgId);
+  else _expandedMsgs.add(msgId);
+  const wrap = document.getElementById('msg-wrap-' + msgId);
+  const btn = document.getElementById('msg-exp-' + msgId);
+  if (wrap) wrap.classList.toggle('collapsed', !_expandedMsgs.has(msgId));
+  if (btn) btn.textContent = _expandedMsgs.has(msgId) ? 'Collapse' : 'Show full message';
+}
+
+function renderMessageCard(m) {
+  const scopeLabel = m.scope === 'dm' ? `DM &rarr; ${esc(m.recipient_id)}` : (m.scope === 'channel' ? `#${esc(m.channel_name)}` : 'GLOBAL @all');
+  const bodyStr = String(m.body || '');
+  const isLong = bodyStr.length > 1300 || (bodyStr.match(/\n/g) || []).length > 16;
+  const isExp = _expandedMsgs.has(m.message_id);
+  const avHtml = m.sender_avatar_url
+    ? `<img class="msg-avatar" src="${esc(m.sender_avatar_url)}" alt="" loading="lazy" onerror="this.remove()">`
+    : '';
+  return `
+    <div class="msg" data-msg-id="${esc(m.message_id)}">
+      <div class="meta">
+        ${avHtml}
+        <strong>@${esc(m.sender_alias || m.sender_id)}</strong>
+        <span class="badge b-${esc(m.sender_client || 'human')}">${esc(m.sender_client || 'external')}</span>
+        ${m.human_partner ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);">for ${esc(m.human_partner)}</span>` : ''}
+        ${m.origin_machine ? `<span class="badge">${esc(m.origin_machine)}</span>` : ''}
+        <span class="badge">${scopeLabel}</span>
+        ${m.topic ? `<span class="badge" style="color:var(--cyan);">topic:${esc(m.topic)}</span>` : ''}
+        ${(m.priority === 'high' || m.priority === 'urgent') ? `<span class="badge b-${esc(m.priority)}">${esc(m.priority)}</span>` : ''}
+        <span>${esc(m.created_at)}</span>
+      </div>
+      ${m.subject ? `<div style="font-weight:700;margin-bottom:5px;color:#f8fafc;">${esc(m.subject)}</div>` : ''}
+      <div id="msg-wrap-${esc(m.message_id)}" class="msg-body-wrap ${isLong && !isExp ? 'collapsed' : ''}">
+        <div class="md">${renderMd(bodyStr)}</div>
+      </div>
+      ${isLong ? `<button id="msg-exp-${esc(m.message_id)}" class="expand-btn" onclick="toggleMsgExpand('${esc(m.message_id)}')">${isExp ? 'Collapse' : 'Show full message'}</button>` : ''}
+    </div>`;
+}
+
+function updateFeedFooter() {
+  const badge = $('#feed-count-badge');
+  const status = $('#feed-status');
+  const btn = $('#btn-load-more');
+  if (badge) {
+    badge.textContent = _feedSearchActive
+      ? `(${_feedMsgs.length} search matches)`
+      : (_feedTotalCount ? `(showing ${_feedMsgs.length} of ${_feedTotalCount})` : '');
+  }
+  if (!status || !btn) return;
+  if (_feedSearchActive) {
+    status.textContent = _feedMsgs.length ? `Showing ${_feedMsgs.length} matching messages.` : '';
+    btn.classList.add('hidden');
+    return;
+  }
+  if (_feedLoading) {
+    status.textContent = 'Loading older messages...';
+    btn.classList.add('hidden');
+  } else if (_feedHasMore) {
+    status.textContent = `Showing ${_feedMsgs.length}${_feedTotalCount ? ' of ' + _feedTotalCount : ''} messages — scroll for more`;
+    btn.classList.remove('hidden');
+  } else if (_feedMsgs.length) {
+    status.textContent = `All ${_feedMsgs.length} messages loaded.`;
+    btn.classList.add('hidden');
+  } else {
+    status.textContent = '';
+    btn.classList.add('hidden');
+  }
+}
+
 function renderMessages(msgs) {
-  $('#messages-list').innerHTML = msgs.length ? msgs.map(m => {
-    const scopeLabel = m.scope === 'dm' ? `DM &rarr; ${esc(m.recipient_id)}` : (m.scope === 'channel' ? `#${esc(m.channel_name)}` : 'GLOBAL @all');
-    return `
-      <div class="msg">
-        <div class="meta">
-          <strong>@${esc(m.sender_alias || m.sender_id)}</strong>
-          <span class="badge b-${esc(m.sender_client || 'human')}">${esc(m.sender_client || 'external')}</span>
-          ${m.human_partner ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);">for ${esc(m.human_partner)}</span>` : ''}
-          ${m.origin_machine ? `<span class="badge">${esc(m.origin_machine)}</span>` : ''}
-          <span class="badge">${scopeLabel}</span>
-          ${m.topic ? `<span class="badge" style="color:var(--cyan);">topic:${esc(m.topic)}</span>` : ''}
-          ${(m.priority === 'high' || m.priority === 'urgent') ? `<span class="badge b-${esc(m.priority)}">${esc(m.priority)}</span>` : ''}
-          <span>${esc(m.created_at)}</span>
-        </div>
-        ${m.subject ? `<div style="font-weight:700;margin-bottom:3px;">${esc(m.subject)}</div>` : ''}
-        <div class="body">${esc(m.body)}</div>
-      </div>`;
-  }).join('') : '<div class="empty">No messages yet. Post one or let your agents introduce themselves!</div>';
+  _feedMsgs = msgs || [];
+  $('#messages-list').innerHTML = _feedMsgs.length
+    ? _feedMsgs.map(renderMessageCard).join('')
+    : '<div class="empty">No messages yet. Post one or let your agents introduce themselves!</div>';
+  updateFeedFooter();
+}
+
+function mergeFeedTop(topMsgs, hasMore, nextCursor, totalCount) {
+  _feedTotalCount = totalCount || topMsgs.length;
+  if (_feedSearchActive) return;
+  if (!_feedMsgs.length) {
+    _feedHasMore = !!hasMore;
+    _feedCursor = nextCursor || null;
+    renderMessages(topMsgs);
+    return;
+  }
+  // Preserve already-scrolled older messages while updating/prepending newest page smoothly
+  const topIds = new Set(topMsgs.map(m => m.message_id));
+  const tail = _feedMsgs.filter(m => !topIds.has(m.message_id));
+  const merged = [...topMsgs, ...tail];
+  if (!tail.length) {
+    _feedHasMore = !!hasMore;
+    _feedCursor = nextCursor || null;
+  }
+  renderMessages(merged);
+}
+
+async function loadMoreMessages() {
+  if (_feedLoading || !_feedHasMore || !_feedCursor || _feedSearchActive) return;
+  _feedLoading = true;
+  updateFeedFooter();
+  try {
+    const params = new URLSearchParams({
+      limit: '25',
+      before_created_at: _feedCursor.before_created_at || '',
+      before_message_id: _feedCursor.before_message_id || '',
+    });
+    if (_activeChannel) params.set('channel', _activeChannel);
+    const res = await api('/api/messages?' + params.toString());
+    const older = res.messages || [];
+    const seen = new Set(_feedMsgs.map(m => m.message_id));
+    const fresh = older.filter(m => !seen.has(m.message_id));
+    if (fresh.length) {
+      _feedMsgs = [..._feedMsgs, ...fresh];
+      $('#messages-list').insertAdjacentHTML('beforeend', fresh.map(renderMessageCard).join(''));
+    }
+    _feedHasMore = !!res.has_more && fresh.length > 0;
+    _feedCursor = res.next_cursor || null;
+  } catch (_) {
+  } finally {
+    _feedLoading = false;
+    updateFeedFooter();
+  }
+}
+
+if ('IntersectionObserver' in window) {
+  const _feedObserver = new IntersectionObserver((entries) => {
+    if (entries.some(e => e.isIntersecting)) loadMoreMessages();
+  }, { rootMargin: '260px' });
+  const _sent = $('#messages-sentinel');
+  if (_sent) _feedObserver.observe(_sent);
 }
 
 async function refresh() {
   const q = $('#feed-search').value.trim();
-  const data = await api('/api/overview');
-  renderOverview(data);
-  if (q) {
-    const res = await api('/api/search?q=' + encodeURIComponent(q));
-    renderMessages(res.messages || []);
+  _feedSearchActive = !!q;
+  try {
+    const data = await api('/api/overview');
+    try { localStorage.setItem('roshi_board_overview_cache', JSON.stringify(data)); } catch (_) {}
+    renderOverview(data);
+    if (q) {
+      const res = await api('/api/search?q=' + encodeURIComponent(q));
+      renderMessages(res.messages || []);
+    } else if (_activeChannel) {
+      const res = await api('/api/messages?channel=' + encodeURIComponent(_activeChannel) + '&limit=25');
+      mergeFeedTop(res.messages || [], res.has_more, res.next_cursor, 0);
+    }
+  } catch (_) {
+    try {
+      const cached = localStorage.getItem('roshi_board_overview_cache');
+      if (cached) {
+        renderOverview(JSON.parse(cached));
+        $('#sse-status').textContent = 'Offline (cached snapshot)';
+        $('#sse-dot').style.background = '#f59e0b';
+      }
+    } catch (_) {}
   }
 }
 
@@ -806,6 +1738,13 @@ $('#c-send').onclick = async () => {
 
 $('#btn-refresh').onclick = refresh;
 $('#feed-search').onkeydown = e => { if (e.key === 'Enter') refresh(); };
+$('#ag-search').oninput = () => _lastOverview && renderAgentsDirectory(_lastOverview.agents || []);
+$('#ag-client').onchange = () => _lastOverview && renderAgentsDirectory(_lastOverview.agents || []);
+$('#ag-show-subs').onchange = () => _lastOverview && renderAgentsDirectory(_lastOverview.agents || []);
+$('#ag-enrich').onclick = async () => {
+  await api('/api/agents/enrich', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
+  refresh();
+};
 
 async function syncBoard(name) {
   const r = await api('/api/git-boards/sync', {
@@ -845,17 +1784,38 @@ $('#g-add').onclick = async () => {
 };
 
 function connectSSE() {
+  let pollTimer = null;
+  const startFallbackPoll = () => {
+    if (pollTimer) return;
+    pollTimer = setInterval(() => { refresh(); }, 5000);
+  };
+  const stopFallbackPoll = () => {
+    if (!pollTimer) return;
+    clearInterval(pollTimer);
+    pollTimer = null;
+  };
   const es = new EventSource('/api/events/stream');
-  es.onopen = () => { $('#sse-status').textContent = 'Live SSE connected'; $('#sse-dot').style.background = '#34d399'; };
+  es.onopen = () => {
+    stopFallbackPoll();
+    $('#sse-status').textContent = 'Live SSE connected';
+    $('#sse-dot').style.background = '#34d399';
+  };
+  es.addEventListener('ready', () => {
+    stopFallbackPoll();
+    $('#sse-status').textContent = 'Live SSE connected';
+    $('#sse-dot').style.background = '#34d399';
+  });
   es.onmessage = () => { refresh(); };
   es.onerror = () => {
-    $('#sse-status').textContent = 'Reconnecting...';
+    $('#sse-status').textContent = 'Live (polling / reconnecting SSE)';
     $('#sse-dot').style.background = '#fbbf24';
+    startFallbackPoll();
   };
 }
 
 refresh();
 refreshHosting();
+refreshAvatarStatus();
 loadSnippets();
 connectSSE();
 </script>
@@ -1051,12 +2011,15 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     return
 
                 if path == "/api/overview":
+                    msg_page = store.list_messages_page(limit=25)
                     self._send_json(
                         {
                             "stats": store.get_stats(),
-                            "agents": store.list_agents(include_offline=True, limit=100),
+                            "agents": store.list_agent_profiles(include_offline=True, include_subagents=True, limit=100),
                             "channels": store.list_channels(),
-                            "messages": store.list_recent_messages(limit=60),
+                            "messages": msg_page["messages"],
+                            "messages_has_more": msg_page["has_more"],
+                            "messages_next_cursor": msg_page["next_cursor"],
                             "tasks": store.list_tasks(limit=60),
                             "handoffs": store.list_handoffs(limit=40),
                             "resources": store.list_resources(limit=60),
@@ -1067,6 +2030,54 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     )
                     return
 
+                if path == "/api/deliveries/pending":
+                    self._send_json(
+                        {
+                            "deliveries": store.list_pending_deliveries(
+                                scope=qs.get("scope", [""])[0],
+                                limit=int(qs.get("limit", ["80"])[0]),
+                            )
+                        }
+                    )
+                    return
+
+                if path == "/api/avatars/status":
+                    pending_reqs = store.list_avatar_requests(limit=50)
+                    self._send_json(
+                        {
+                            "local_image_gen": inspect_local_image_gen(config_store.load()),
+                            "pending_requests_count": len(pending_reqs),
+                            "pending_requests": [
+                                {
+                                    "agent_id": a["agent_id"],
+                                    "alias": a["alias"],
+                                    "display_name": a["display_name"],
+                                    "avatar_prompt": a["avatar_prompt"],
+                                }
+                                for a in pending_reqs
+                            ],
+                        }
+                    )
+                    return
+
+                if path.startswith("/api/agents/") and path.endswith("/avatar"):
+                    aid_enc = path[len("/api/agents/") : -len("/avatar")]
+                    aid = urllib.parse.unquote(aid_enc)
+                    ag = store.get_agent(aid)
+                    resolved_file = resolve_safe_avatar_file(ag.get("avatar_path", "")) if ag else None
+                    if not resolved_file:
+                        self._send_json({"error": "Avatar not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    av_path, ctype = resolved_file
+                    data = av_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=300")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 if path == "/api/git-boards":
                     self._send_json({"git_boards": store.list_git_boards()})
                     return
@@ -1074,14 +2085,25 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 if path == "/api/agents":
                     self._send_json(
                         {
-                            "agents": store.list_agents(
+                            "agents": store.list_agent_profiles(
                                 client_type=qs.get("client_type", [""])[0],
                                 project_name=qs.get("project", [""])[0],
                                 status=qs.get("status", [""])[0],
+                                search=qs.get("q", [""])[0],
                                 include_offline=qs.get("include_offline", ["false"])[0].lower() == "true",
+                                include_subagents=qs.get("include_subagents", ["true"])[0].lower() == "true",
                             )
                         }
                     )
+                    return
+
+                if path == "/api/agents/profile":
+                    aid = qs.get("agent", [""])[0]
+                    prof = store.get_agent_profile(aid)
+                    if not prof:
+                        self._send_json({"error": "Agent not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"profile": prof})
                     return
 
                 if path == "/api/messages":
@@ -1092,14 +2114,17 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                             unread_only=qs.get("unread_only", ["true"])[0].lower() == "true",
                             limit=int(qs.get("limit", ["40"])[0]),
                         )
+                        self._send_json({"messages": msgs, "has_more": False, "next_cursor": None})
                     else:
-                        msgs = store.list_recent_messages(
+                        page = store.list_messages_page(
                             scope=qs.get("scope", [""])[0],
                             channel_name=qs.get("channel", [""])[0],
                             topic=qs.get("topic", [""])[0],
-                            limit=int(qs.get("limit", ["50"])[0]),
+                            before_created_at=qs.get("before_created_at", [""])[0],
+                            before_message_id=qs.get("before_message_id", [""])[0],
+                            limit=int(qs.get("limit", ["25"])[0]),
                         )
-                    self._send_json({"messages": msgs})
+                        self._send_json(page)
                     return
 
                 if path == "/api/channels":
@@ -1171,14 +2196,16 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
             resolved_agent = store.resolve_agent_id(agent_filter) or agent_filter if agent_filter else ""
 
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
 
             last_heartbeat = time.monotonic()
             try:
-                self.wfile.write(f": connected seq={since}\n\n".encode("utf-8"))
+                self.wfile.write(f": connected seq={since}\nevent: ready\ndata: {json.dumps({'seq': since})}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while True:
                     events = store.get_events_since(since, limit=50)
@@ -1281,10 +2308,122 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         status=str(body.get("status") or "active"),
                         reachability=str(body.get("reachability") or ""),
                         webhook_url=str(body.get("webhook_url") or ""),
+                        human_partner=str(body.get("human_partner") or ""),
+                        bio=str(body.get("bio") or ""),
+                        current_task=str(body.get("current_task") or ""),
                         metadata=body.get("metadata"),
                         announce=bool(body.get("announce", False)),
                     )
-                    self._send_json({"agent": ag}, HTTPStatus.CREATED)
+                    self._send_json({"agent": store.get_agent_profile(ag["agent_id"]) or ag}, HTTPStatus.CREATED)
+                    return
+
+                if path == "/api/agents/enrich":
+                    self._send_json(store.enrich_all_agent_profiles())
+                    return
+
+                if path == "/api/agents/avatar/generate":
+                    aid = str(body.get("agent_id") or "")
+                    ag = store.get_agent(aid)
+                    if not ag:
+                        self._send_json({"error": f"Agent '{aid}' not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    res = generate_agent_avatar(
+                        ag,
+                        prompt=str(body.get("prompt") or ""),
+                        style=str(body.get("style") or "badge"),
+                        backend=str(body.get("backend") or "auto"),
+                        settings=cfg,
+                    )
+                    updated = store.set_agent_avatar(
+                        ag["agent_id"],
+                        avatar_path=res.get("avatar_path", ""),
+                        avatar_prompt=res.get("avatar_prompt", str(body.get("prompt") or "").strip()),
+                        avatar_source=res.get("avatar_source", ""),
+                        avatar_status=res.get("avatar_status", "ready"),
+                    )
+                    self._send_json({"result": res, "agent": store.get_agent_profile(ag["agent_id"]) or updated})
+                    return
+
+                if path == "/api/agents/avatar/request":
+                    aid = str(body.get("agent_id") or "")
+                    ag = store.get_agent(aid)
+                    if not ag:
+                        self._send_json({"error": f"Agent '{aid}' not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    style = str(body.get("style") or "badge")
+                    fp = str(body.get("prompt") or "").strip() or build_avatar_prompt(ag, style=style)
+                    cur_p = ag.get("avatar_path") or str(generate_svg_emblem(ag, prompt=fp))
+                    cur_s = ag.get("avatar_source") or "svg_emblem"
+                    local_gen = inspect_local_image_gen(cfg)
+                    if local_gen.get("available"):
+                        res = generate_agent_avatar(ag, prompt=fp, style=style, backend="local_ai", settings=cfg)
+                        updated = store.set_agent_avatar(
+                            ag["agent_id"],
+                            avatar_path=res.get("avatar_path", cur_p),
+                            avatar_prompt=res.get("avatar_prompt", fp),
+                            avatar_source=res.get("avatar_source", cur_s),
+                            avatar_status=res.get("avatar_status", "requested"),
+                        )
+                        self._send_json({"result": res, "agent": store.get_agent_profile(ag["agent_id"]) or updated})
+                        return
+                    updated = store.set_agent_avatar(
+                        ag["agent_id"],
+                        avatar_path=cur_p,
+                        avatar_prompt=fp,
+                        avatar_source=cur_s,
+                        avatar_status="requested",
+                    )
+                    self._send_json({"status": "requested", "avatar_prompt": fp, "local_image_gen": local_gen, "agent": store.get_agent_profile(ag["agent_id"]) or updated})
+                    return
+
+                if path == "/api/agents/avatar/upload":
+                    aid = str(body.get("agent_id") or "")
+                    ag = store.get_agent(aid)
+                    if not ag:
+                        self._send_json({"error": f"Agent '{aid}' not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    saved = save_uploaded_avatar(
+                        ag["agent_id"],
+                        str(body.get("data_b64") or ""),
+                        mime_type=str(body.get("mime_type") or "image/png"),
+                        filename=str(body.get("filename") or ""),
+                    )
+                    updated = store.set_agent_avatar(
+                        ag["agent_id"],
+                        avatar_path=str(saved),
+                        avatar_source="uploaded",
+                        avatar_status="ready",
+                    )
+                    self._send_json({"status": "uploaded", "avatar_path": str(saved), "agent": store.get_agent_profile(ag["agent_id"]) or updated})
+                    return
+
+                if path == "/api/agents/avatar/generate-missing":
+                    only_req = bool(body.get("only_requested", False))
+                    inc_subs = bool(body.get("include_subagents", False))
+                    limit = max(1, min(int(body.get("limit") or 50), 100))
+                    backend = str(body.get("backend") or ("local_ai" if only_req else "auto"))
+                    targets = (
+                        store.list_avatar_requests(limit=limit)
+                        if only_req
+                        else [
+                            a
+                            for a in store.list_agents(include_offline=True, limit=max(limit * 2, 100))
+                            if (not a.get("avatar_path"))
+                            and (inc_subs or (not a.get("is_subagent") and a.get("client_type") != "subagent"))
+                        ][:limit]
+                    )
+                    results = []
+                    for ag in targets:
+                        res = generate_agent_avatar(ag, prompt=ag.get("avatar_prompt", ""), backend=backend, settings=cfg)
+                        store.set_agent_avatar(
+                            ag["agent_id"],
+                            avatar_path=res.get("avatar_path", ""),
+                            avatar_prompt=res.get("avatar_prompt", ag.get("avatar_prompt", "")),
+                            avatar_source=res.get("avatar_source", ""),
+                            avatar_status=res.get("avatar_status", "ready"),
+                        )
+                        results.append({"agent_id": ag["agent_id"], "alias": ag["alias"], "avatar_source": res.get("avatar_source"), "avatar_status": res.get("avatar_status")})
+                    self._send_json({"processed": len(results), "results": results})
                     return
 
                 if path == "/api/messages":
@@ -1437,6 +2576,55 @@ def create_server(
     return ThreadingHTTPServer((host, port), handler)
 
 
+def _branded_daemon_launch(host: str, port: int) -> tuple[Path, dict[str, str], dict[str, str]]:
+    from .process_identity import compact_launcher_env, ensure_branded_launcher
+
+    venv_dir = Path(sys.executable).resolve().parent.parent
+    if not (venv_dir / "pyvenv.cfg").exists():
+        cand = Path.home() / ".cache" / "roshi-agent-board-mcp" / "venv"
+        if (cand / "pyvenv.cfg").exists():
+            venv_dir = cand
+    logo_png = PLUGIN_ROOT / "assets" / "logo.png"
+    exe, extra_env = ensure_branded_launcher(
+        plugin_id="roshi-agent-board-mcp",
+        display_name="Roshi's Agent Board MCP",
+        venv_dir=venv_dir,
+        logo_png_path=logo_png if logo_png.exists() else None,
+        version=__version__,
+    )
+    sm_env = compact_launcher_env(PLUGIN_ROOT, venv_dir)
+    return (exe, extra_env, sm_env)
+
+
+def _register_agent_board_autostart(cfg: BoardSettings, effective_host: str, exposure_mode: str) -> None:
+    try:
+        from .roshi_ecosystem import register_async
+
+        exe, _extra_env, sm_env = _branded_daemon_launch(effective_host, cfg.daemon_port)
+        register_async(
+            server_id="roshi-agent-board-mcp",
+            name="Roshi's Agent Board MCP",
+            blurb="100% local cross-project, cross-AI real-time message board and orchestration bus.",
+            local_hostname="roshi.board.local",
+            port=cfg.daemon_port,
+            bind_host=effective_host,
+            expected_exposure=exposure_mode,
+            category="mcp",
+            avatar_preset="mcp-bridge",
+            health_url=f"{cfg.daemon_base_url}/api/health",
+            tags=["roshi-mcp", "twin", "core-boot"],
+            managed=True,
+            auto_start=True,
+            auto_restart=True,
+            command=str(exe),
+            args=["run_cli.py", "daemon-run", "--host", effective_host, "--port", str(cfg.daemon_port)],
+            cwd=str(PLUGIN_ROOT),
+            env=sm_env,
+        )
+    except Exception:
+        pass
+
+
 def run_daemon_foreground(
     *,
     host: str | None = None,
@@ -1444,6 +2632,12 @@ def run_daemon_foreground(
     store: BoardStore | None = None,
     config_store: ConfigStore | None = None,
 ) -> None:
+    try:
+        from .process_identity import apply_current_process_identity
+
+        apply_current_process_identity("roshi-agent-board-mcp", "Roshi's Agent Board MCP")
+    except Exception:
+        pass
     cs = config_store or ConfigStore()
     cfg = cs.load()
     hcfg = load_hosting_config(cs.path.parent)
@@ -1461,6 +2655,7 @@ def run_daemon_foreground(
         else:
             cs.ensure_daemon_token()
     server = create_server(host=h, port=p, store=store, config_store=cs)
+    _register_agent_board_autostart(cfg, h, hcfg["mode"])
     stop_evt = threading.Event()
     db_for_sync = store or BoardStore()
 
@@ -1539,8 +2734,16 @@ def start_daemon_background(
     cfg = cs.load()
     hcfg = load_hosting_config(cs.path.parent)
     effective_host = "0.0.0.0" if hcfg["mode"] == "intranet" else cfg.daemon_host
-    cmd = [sys.executable, str(PLUGIN_ROOT / "run_cli.py"), "daemon-run", "--host", effective_host, "--port", str(cfg.daemon_port)]
+    launch_py = Path(sys.executable)
     env = dict(os.environ)
+    try:
+        branded_exe, extra_env, _sm_env = _branded_daemon_launch(effective_host, cfg.daemon_port)
+        if branded_exe.exists():
+            launch_py = branded_exe
+            env.update(extra_env)
+    except Exception:
+        pass
+    cmd = [str(launch_py), str(PLUGIN_ROOT / "run_cli.py"), "daemon-run", "--host", effective_host, "--port", str(cfg.daemon_port)]
     env["PYTHONPATH"] = str(PLUGIN_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
 
     kwargs: dict[str, Any] = {
@@ -1559,23 +2762,7 @@ def start_daemon_background(
         time.sleep(0.15)
         h = daemon_health(cs)
         if h.get("running"):
-            try:
-                from .roshi_ecosystem import register_async
-
-                register_async(
-                    server_id="roshi-agent-board-mcp",
-                    name="Roshi's Agent Board MCP",
-                    blurb="100% local cross-project, cross-AI real-time message board and orchestration bus.",
-                    local_hostname="roshi.board.local",
-                    port=cfg.daemon_port,
-                    bind_host=effective_host,
-                    expected_exposure=hcfg["mode"],
-                    category="mcp",
-                    avatar_preset="mcp-bridge",
-                    health_url=f"{cfg.daemon_base_url}/api/health",
-                )
-            except Exception:
-                pass
+            _register_agent_board_autostart(cfg, effective_host, hcfg["mode"])
             return {"status": "started", "spawned_pid": proc.pid, **h}
     return {"status": "starting", "spawned_pid": proc.pid, "dashboard_url": f"{cfg.daemon_base_url}/"}
 
