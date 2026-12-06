@@ -23,7 +23,16 @@ from typing import Any
 
 from . import __version__
 from .clients import get_client_snippets
-from .config import BoardSettings, ConfigStore, get_daemon_state_path
+from .config import BoardSettings, CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_daemon_state_path
+from .desktop_app import (
+    SERVICE_WORKER_JS,
+    build_manifest_json,
+    dismiss_app_install_prompt,
+    get_app_install_status,
+    install_local_desktop_app,
+    open_dashboard_window,
+    render_app_install_widget,
+)
 from .git_sync import add_git_board, sync_git_board
 from .hosting import (
     get_hosting_info,
@@ -96,13 +105,15 @@ def dispatch_side_effects(cfg: BoardSettings, message: dict[str, Any]) -> None:
     _maybe_notify_speech_async(cfg, message)
 
 
-DASHBOARD_HTML = r"""<!DOCTYPE html>
+_DASHBOARD_BODY = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#08101c">
 <title>Roshi's Agent Board — Live Cross-AI Hub</title>
 <link rel="icon" type="image/png" href="/assets/logo.png?v=5" />
+<link rel="manifest" href="/manifest.webmanifest" />
 <style>
   :root {
     --bg: #08101c;
@@ -848,9 +859,15 @@ refreshHosting();
 loadSnippets();
 connectSSE();
 </script>
+__ROSHI_APP_INSTALL_WIDGET__
 </body>
 </html>
 """
+
+DASHBOARD_HTML = _DASHBOARD_BODY.replace(
+    "__ROSHI_APP_INSTALL_WIDGET__",
+    render_app_install_widget("Roshi's Agent Board", f"https://{CANONICAL_DAEMON_HOSTNAME}/"),
+)
 
 
 def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str = "127.0.0.1") -> type[BaseHTTPRequestHandler]:
@@ -884,8 +901,8 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 self._send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
                 return False
 
-            # Loopback client: allow local hosting control plane without token.
-            if clean_path == "/api/v1/hosting":
+            # Loopback client: allow local hosting & desktop-app control plane without token.
+            if clean_path == "/api/v1/hosting" or clean_path.startswith("/api/v1/app/"):
                 return True
 
             if cfg.daemon_require_auth and not live_intranet:
@@ -938,6 +955,33 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 self._send_html(DASHBOARD_HTML)
                 return
 
+            if path == "/manifest.webmanifest":
+                manifest = build_manifest_json(
+                    app_name="Roshi's Agent Board",
+                    short_name="Roshi Board",
+                    description="100% local cross-project, cross-AI real-time message board and orchestration bus.",
+                    canonical_url=f"https://{CANONICAL_DAEMON_HOSTNAME}/",
+                )
+                raw = json.dumps(manifest, indent=2).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/sw.js":
+                raw = SERVICE_WORKER_JS.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Service-Worker-Allowed", "/")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
             if path.startswith("/assets/"):
                 name = Path(path[len("/assets/"):]).name
                 asset_path = (PLUGIN_ROOT / "assets" / name).resolve()
@@ -980,6 +1024,17 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 return
 
             try:
+                if path == "/api/v1/app/status":
+                    self._send_json(
+                        get_app_install_status(
+                            app_name="Roshi's Agent Board",
+                            short_name="Roshi Board",
+                            canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+                            state_dir=state_dir,
+                        )
+                    )
+                    return
+
                 if path == "/api/v1/hosting":
                     want_reveal = qs.get("reveal_token", ["0"])[0].lower() in ("1", "true", "yes")
                     include_token = bool(want_reveal and self._is_local_client())
@@ -1148,11 +1203,55 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path in ("/api/v1/app/install", "/api/v1/app/dismiss-install", "/api/v1/app/open"):
+                if not self._is_local_client():
+                    self._send_json(
+                        {
+                            "status": "forbidden",
+                            "error": "Desktop app endpoints are strictly loopback-only (local host machine only).",
+                        },
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
             if not self._check_auth(path):
                 return
             try:
                 body = self._read_json()
                 cfg = config_store.load()
+
+                if path == "/api/v1/app/install":
+                    actual_port = self.server.server_address[1] if hasattr(self.server, "server_address") else cfg.daemon_port
+                    logo_path = PLUGIN_ROOT / "assets" / "logo.png"
+                    res = install_local_desktop_app(
+                        app_name="Roshi's Agent Board",
+                        short_name="Roshi Board",
+                        canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+                        port=int(actual_port or cfg.daemon_port),
+                        logo_path=logo_path if logo_path.exists() else None,
+                        state_dir=state_dir,
+                        create_desktop_shortcut=bool(body.get("create_desktop_shortcut", True)),
+                    )
+                    self._send_json(res, 200 if res.get("installed") else 500)
+                    return
+
+                if path == "/api/v1/app/dismiss-install":
+                    self._send_json(dismiss_app_install_prompt(state_dir))
+                    return
+
+                if path == "/api/v1/app/open":
+                    actual_port = self.server.server_address[1] if hasattr(self.server, "server_address") else cfg.daemon_port
+                    res = open_dashboard_window(
+                        app_name="Roshi's Agent Board",
+                        short_name="Roshi Board",
+                        canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+                        port=int(actual_port or cfg.daemon_port),
+                        state_dir=state_dir,
+                        start_path=str(body.get("start_path") or "/"),
+                        prefer_installed=bool(body.get("prefer_installed", True)),
+                        allow_daemon_delegation=False,
+                    )
+                    self._send_json(res)
+                    return
 
                 if path == "/api/v1/hosting":
                     info = set_hosting_mode(

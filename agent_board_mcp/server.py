@@ -27,13 +27,14 @@ from .antigravity_bridge import (
     is_conversation_service_available,
 )
 from .clients import get_client_snippets
-from .config import ConfigStore, get_db_path, get_shared_dir, get_state_dir
+from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_db_path, get_shared_dir, get_state_dir
 from .daemon import (
     daemon_health,
     dispatch_side_effects,
     start_daemon_background,
     stop_daemon,
 )
+from .desktop_app import open_dashboard_window
 from .git_sync import add_git_board, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
@@ -166,6 +167,39 @@ def manage_daemon(
         h = daemon_health(config_store)
         return {"dashboard_url": h["dashboard_url"], "running": h["running"]}
     return daemon_health(config_store)
+
+
+@mcp.tool(
+    title="Open Agent Board Desktop App",
+    description=(
+        "Start the local Agent Board daemon if needed and open Roshi's Agent Board as a native "
+        "chromeless desktop app window (preferring any installed local PWA / Desktop App shortcut "
+        "first, else Edge/Chrome/Brave --app mode). Always returns canonical https://roshi.board.local/."
+    ),
+    annotations=ToolAnnotations(
+        title="Open Agent Board Desktop App",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def open_dashboard(
+    prefer_installed: bool = True,
+    start_path: str = "/",
+) -> dict[str, Any]:
+    cs = ConfigStore()
+    cfg = cs.load()
+    return open_dashboard_window(
+        app_name="Roshi's Agent Board",
+        short_name="Roshi Board",
+        canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+        port=cfg.daemon_port,
+        state_dir=cs.path.parent,
+        ensure_daemon=lambda: start_daemon_background(config_store=cs),
+        start_path=start_path,
+        prefer_installed=prefer_installed,
+    )
 
 
 @mcp.tool(

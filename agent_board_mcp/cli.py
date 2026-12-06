@@ -13,11 +13,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 from .antigravity_bridge import build_handoff_prompt, create_antigravity_conversation
 from .clients import get_client_snippets
-from .config import ConfigStore
+from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore
 from .daemon import (
     daemon_health,
     dispatch_side_effects,
@@ -25,6 +26,7 @@ from .daemon import (
     start_daemon_background,
     stop_daemon,
 )
+from .desktop_app import install_local_desktop_app, open_dashboard_window
 from .git_sync import add_git_board, sync_git_board
 from .hooks import handle_hook_payload
 from .hosting import get_hosting_info, set_hosting_mode
@@ -121,6 +123,17 @@ def main(argv: list[str] | None = None) -> int:
     host_sub.add_parser("rotate-token", help="Rotate the Intranet Bearer token cleanly (never prints raw token)")
     host_sub.add_parser("start", help="Start the daemon under current hosting mode")
     host_sub.add_parser("stop", help="Stop the running daemon")
+    p_h_open = host_sub.add_parser(
+        "open-dashboard",
+        help="Start daemon if needed and open Roshi's Agent Board as a native desktop app window",
+    )
+    p_h_open.add_argument("--no-prefer-installed", action="store_true", help="Always launch chromeless browser --app mode directly")
+    p_h_open.add_argument("--path", default="/", help="Optional initial dashboard path (default /)")
+    p_h_inst = host_sub.add_parser(
+        "install-app",
+        help="Install Roshi's Agent Board as an OS-native local desktop app shortcut (Start Menu + Desktop)",
+    )
+    p_h_inst.add_argument("--no-desktop-shortcut", action="store_true", help="Skip creating a Desktop shortcut")
 
     p_gadd = sub.add_parser("git-add", help="Connect a Git repository as a cross-machine/team sync board")
     p_gadd.add_argument("--name", required=True)
@@ -324,6 +337,34 @@ def main(argv: list[str] | None = None) -> int:
             info["daemon"] = res
             _print_json(info)
             return 0
+        if args.hosting_cmd == "open-dashboard":
+            cfg_now = cs.load()
+            res = open_dashboard_window(
+                app_name="Roshi's Agent Board",
+                short_name="Roshi Board",
+                canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+                port=cfg_now.daemon_port,
+                state_dir=state_dir,
+                ensure_daemon=lambda: start_daemon_background(config_store=cs),
+                start_path=args.path,
+                prefer_installed=not args.no_prefer_installed,
+            )
+            _print_json(res)
+            return 0 if res.get("opened") else 1
+        if args.hosting_cmd == "install-app":
+            cfg_now = cs.load()
+            logo_path = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
+            res = install_local_desktop_app(
+                app_name="Roshi's Agent Board",
+                short_name="Roshi Board",
+                canonical_hostname=CANONICAL_DAEMON_HOSTNAME,
+                port=cfg_now.daemon_port,
+                logo_path=logo_path if logo_path.exists() else None,
+                state_dir=state_dir,
+                create_desktop_shortcut=not args.no_desktop_shortcut,
+            )
+            _print_json(res)
+            return 0 if res.get("installed") else 1
 
     if args.cmd == "git-add":
         ch_list = [c.strip() for c in args.channels.split(",") if c.strip()]
