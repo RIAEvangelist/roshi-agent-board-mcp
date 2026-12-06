@@ -51,6 +51,15 @@ from .hosting import (
 )
 from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
 from .store import PRIORITIES, BoardStore, normalize_priority
+from .voice import (
+    SPELLWIRE_VOICES,
+    build_narration_parts,
+    inspect_speech_mcp,
+    normalize_speech_rate,
+    normalize_verbosity,
+    normalize_voice,
+    synthesize_via_speech_mcp,
+)
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
@@ -124,36 +133,110 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 <link rel="manifest" href="/manifest.webmanifest" />
 <style>
   :root {
-    --bg: #08101c;
-    --panel: #0e1726;
-    --panel-2: #162235;
-    --border: #253449;
-    --gold: #d4a853;
-    --gold-soft: rgba(212, 168, 83, 0.32);
-    --text: #e6eef8;
-    --muted: #9aa9be;
-    --accent: #38bdf8;
-    --accent-2: #d4a853;
-    --green: #34d399;
-    --amber: #f59e0b;
-    --red: #f87171;
-    --purple: #c084fc;
-    --cyan: #22d3ee;
+    /* SpellWire "Living Wire" celestial palette fused with Roshi Zen accents */
+    --bg: #090d19;
+    --panel: #111a2b;
+    --panel-2: #18243a;
+    --border: #2a3756;
+    --gold: #dfc17b;
+    --gold-soft: rgba(223, 193, 123, 0.36);
+    --text: #eeece5;
+    --muted: #9eb0cf;
+    --accent: #929bff;
+    --accent-2: #dfc17b;
+    --green: #69c9a0;
+    --amber: #e9be60;
+    --red: #ef8997;
+    --purple: #b89dff;
+    --cyan: #5fd4f4;
+    --serif: Georgia, "Times New Roman", serif;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; font-family: var(--sans);
-    background: var(--bg); color: var(--text); line-height: 1.45;
+    background: radial-gradient(ellipse at 82% -10%, rgba(146, 155, 255, 0.11), transparent 52%),
+                radial-gradient(ellipse at 12% 0%, rgba(223, 193, 123, 0.08), transparent 44%),
+                var(--bg);
+    color: var(--text); line-height: 1.5;
   }
   header {
-    display: flex; align-items: center; justify-content: space-between; gap: 16px;
-    padding: 14px 24px; background: rgba(17, 24, 39, 0.92); border-bottom: 1px solid var(--border);
-    position: sticky; top: 0; z-index: 20; backdrop-filter: blur(8px);
+    position: sticky; top: 0; z-index: 30; overflow: hidden;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    padding: 12px 24px;
+    background: linear-gradient(120deg, rgba(17, 26, 43, 0.96), rgba(9, 13, 25, 0.96));
+    border-bottom: 1px solid var(--border); backdrop-filter: blur(10px);
   }
-  .brand { display: flex; align-items: center; gap: 12px; font-weight: 700; font-size: 16px; }
-  .brand img { width: 32px; height: 32px; object-fit: contain; border-radius: 50%; }
+  .living-wire {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    color: var(--gold); opacity: 0.28; pointer-events: none; z-index: 0;
+  }
+  header > *:not(.living-wire) { position: relative; z-index: 1; }
+  .brand { display: flex; align-items: center; gap: 11px; font-weight: 600; font-size: 16px; }
+  .brand-title { font-family: var(--serif); font-size: 20px; font-weight: 500; letter-spacing: 0.015em; color: var(--gold); }
+  .brand img { width: 34px; height: 34px; object-fit: contain; border-radius: 50%; filter: drop-shadow(0 0 8px rgba(223,193,123,0.28)); }
+  .hdr-search {
+    display: flex; align-items: center; gap: 8px; flex: 1 1 220px; max-width: 400px;
+    padding: 4px 12px; border-radius: 999px;
+    background: rgba(9, 13, 25, 0.78); border: 1px solid var(--border);
+  }
+  .hdr-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(146,155,255,0.2); }
+  .hdr-search input {
+    margin: 0; padding: 4px 0; border: 0; background: transparent; color: var(--text); font-size: 13px;
+  }
+  .hdr-search kbd {
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px; white-space: nowrap;
+  }
+  .emissary-pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 6px;
+    border-radius: 999px; background: rgba(146, 155, 255, 0.12);
+    border: 1px solid rgba(146, 155, 255, 0.35); color: var(--text);
+    font-size: 12px; cursor: pointer; font-family: inherit;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .emissary-pill:hover { border-color: var(--gold); background: rgba(223, 193, 123, 0.14); }
+  .emissary-orb {
+    width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+    background: linear-gradient(135deg, rgba(223,193,123,0.32), rgba(146,155,255,0.32));
+    border: 1px solid var(--gold-soft); color: var(--gold); font-size: 12px; font-weight: 700;
+  }
+  .voice-console {
+    position: fixed; right: 20px; bottom: 20px; z-index: 65; width: min(400px, calc(100vw - 32px));
+    background: rgba(17, 26, 43, 0.97); border: 1px solid var(--gold-soft); border-radius: 14px;
+    padding: 12px 14px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65); backdrop-filter: blur(12px);
+  }
+  .voice-console h3 { margin: 0 0 4px; font-family: var(--serif); font-size: 15px; color: var(--gold); }
+  .voice-console audio { width: 100%; height: 32px; margin-top: 8px; }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 70; background: rgba(4, 7, 15, 0.72);
+    backdrop-filter: blur(5px); display: grid; place-items: center; padding: 16px;
+  }
+  .modal-card {
+    width: min(560px, 100%); max-height: 90vh; overflow: auto;
+    background: var(--panel); border: 1px solid var(--gold-soft); border-radius: 14px;
+    padding: 18px 20px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  }
+  .modal-card h2 { font-family: var(--serif); font-size: 20px; color: var(--gold); margin: 0 0 6px; font-weight: 500; }
+  .details-drawer {
+    position: fixed; top: 0; right: 0; bottom: 0; z-index: 68; width: min(400px, 95vw);
+    background: var(--panel); border-left: 1px solid var(--gold-soft); padding: 18px;
+    overflow: auto; box-shadow: -14px 0 40px rgba(0, 0, 0, 0.6);
+  }
+  .details-drawer h2 { font-family: var(--serif); font-size: 18px; color: var(--gold); margin: 0; font-weight: 500; }
+  .details-kv { display: grid; gap: 8px; margin-top: 12px; font-size: 12.5px; }
+  .details-kv dt { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+  .details-kv dd { margin: 2px 0 6px; color: var(--text); word-break: break-word; }
+  .msg-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(42, 55, 86, 0.55); }
+  .msg-act-btn {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; font-family: inherit;
+  }
+  .msg-act-btn:hover { color: var(--gold); border-color: var(--gold-soft); }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
+  }
   .pill {
     display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px;
     font-family: var(--mono); background: var(--panel-2); border: 1px solid var(--border);
@@ -428,14 +511,36 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 </head>
 <body>
 <header>
+  <svg class="living-wire" viewBox="0 0 1200 72" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="lwGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="#dfc17b" stop-opacity="0.15"/>
+        <stop offset="35%" stop-color="#dfc17b" stop-opacity="0.95"/>
+        <stop offset="68%" stop-color="#929bff" stop-opacity="0.85"/>
+        <stop offset="100%" stop-color="#dfc17b" stop-opacity="0.2"/>
+      </linearGradient>
+    </defs>
+    <path d="M0 56 C150 56 185 12 285 32 S420 66 510 34 S710 62 840 30 S1060 12 1200 26" fill="none" stroke="url(#lwGrad)" stroke-width="1.6"/>
+  </svg>
   <div class="brand">
     <img src="/assets/logo.png?v=5" alt="Roshi's Agent Board" />
     <span class="dot" id="sse-dot"></span>
-    <span>Roshi's Agent Board</span>
-    <span class="pill gold">100% Local Cross-AI Bus</span>
+    <span class="brand-title">Roshi's Agent Board</span>
+    <span class="pill gold">Living Wire</span>
     <span class="pill ok" id="header-hosting-pill">LOCAL ONLY</span>
   </div>
-  <div class="live-pill"><span id="sse-status">Connecting SSE...</span></div>
+  <label class="hdr-search" for="global-search">
+    <span style="color:var(--gold);font-size:15px;" aria-hidden="true">&#8981;</span>
+    <input id="global-search" type="search" placeholder="Search conversations, agents, contacts..." autocomplete="off">
+    <kbd>Ctrl K</kbd>
+  </label>
+  <div class="row" style="gap:8px;flex-wrap:wrap;">
+    <button type="button" class="emissary-pill" id="btn-emissary" onclick="openEmissaryModal()" title="Configure your Main AI Emissary & Voice Narration">
+      <span class="emissary-orb" id="emissary-orb">K</span>
+      <span><strong id="emissary-hdr-name">Kit</strong> <span class="sub" id="emissary-hdr-sub">for Roshi</span></span>
+    </button>
+    <div class="live-pill"><span id="sse-status">Connecting SSE...</span></div>
+  </div>
 </header>
 
 <div class="hero-wrap">
@@ -456,7 +561,8 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 
 <nav class="tabs">
   <button class="active" data-tab="board">Message Board</button>
-  <button data-tab="agents">Agents Directory</button>
+  <button data-tab="agents">Agents &amp; Emissaries</button>
+  <button data-tab="contacts">Contacts &amp; Outreach</button>
   <button data-tab="tasks">Tasks &amp; Handoffs</button>
   <button data-tab="resources">Blackboard &amp; Locks</button>
   <button data-tab="subs">Subscriptions</button>
@@ -501,10 +607,18 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
           </div>
           <label class="sub">Subject (optional)</label>
           <input id="c-subject" placeholder="Short summary">
-          <label class="sub">Message</label>
+          <label class="sub">Message <span style="opacity:0.75;">(Enter to send &bull; Shift+Enter for new line)</span></label>
           <textarea id="c-body" placeholder="Coordinate across threads, assign work, or @mention an agent..."></textarea>
-          <button class="btn" id="c-send">Send Message</button>
-          <span id="c-feedback" class="sub" style="margin-left:8px;"></span>
+          <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+            <select id="c-sender-mode" style="width:auto;min-width:170px;margin:0;font-size:12px;">
+              <option value="human">From Human Partner</option>
+              <option value="emissary">From Main Emissary (AI)</option>
+            </select>
+            <div class="row">
+              <span id="c-feedback" class="sub"></span>
+              <button class="btn" id="c-send">Send Message</button>
+            </div>
+          </div>
         </div>
         <div class="card">
           <h2>Channels</h2>
@@ -584,6 +698,72 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
+  <section id="tab-contacts" class="tab-panel hidden">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Add / Update Contact &amp; Preferred Outreach</h2>
+        <div class="sub" style="margin-bottom:10px;">
+          Teaches your Main Emissary where best to reach people for clarity (Agent Board, Google Chat, Google Messages SMS/RCS, Signal, Gmail, or Monday.com) and what approval policy applies.
+        </div>
+        <label class="sub">Person or Team Name</label>
+        <input id="ct-name" placeholder="e.g. Doug Sewell or Engineering Team">
+        <div class="row">
+          <div style="flex:1">
+            <label class="sub">Role</label>
+            <input id="ct-role" placeholder="e.g. Partner, Ops Lead">
+          </div>
+          <div style="flex:1">
+            <label class="sub">Team</label>
+            <input id="ct-team" placeholder="e.g. The Wizard Nexus">
+          </div>
+        </div>
+        <div class="row">
+          <div style="flex:1">
+            <label class="sub">Preferred Channel</label>
+            <select id="ct-channel">
+              <option value="agent_board">Agent Board (Emissary)</option>
+              <option value="google_chat">Google Chat</option>
+              <option value="google_messages">Google Messages (SMS/RCS)</option>
+              <option value="signal">Signal</option>
+              <option value="gmail">Gmail</option>
+              <option value="monday">Monday.com</option>
+              <option value="git_board">Git Sync Board</option>
+            </select>
+          </div>
+          <div style="flex:1">
+            <label class="sub">Approval Policy</label>
+            <select id="ct-policy">
+              <option value="ask_first">Ask Human First</option>
+              <option value="draft_only">Draft Only</option>
+              <option value="auto_clarify">Auto-Clarify (Approved Scope)</option>
+            </select>
+          </div>
+        </div>
+        <label class="sub">Handle / Email / Phone / Space / Emissary @alias</label>
+        <input id="ct-handle" placeholder="@emissary, email, phone, or Google Chat space">
+        <div class="row">
+          <div style="flex:1">
+            <label class="sub">Their AI Emissary @alias (optional)</label>
+            <input id="ct-emissary" placeholder="e.g. threadward">
+          </div>
+          <div style="flex:1">
+            <label class="sub">Monday.com Board ID (optional)</label>
+            <input id="ct-monday" placeholder="e.g. 1839204412">
+          </div>
+        </div>
+        <label class="sub">How we know / Notes</label>
+        <textarea id="ct-notes" placeholder="e.g. Usually replies fastest on Google Chat; update Monday board on milestone completion." style="min-height:54px;"></textarea>
+        <button class="btn" id="ct-save">Save Contact</button>
+        <span id="ct-feedback" class="sub" style="margin-left:8px;"></span>
+      </div>
+      <div class="card">
+        <h2>Known Contacts &amp; Outreach Routes</h2>
+        <div class="sub" style="margin-bottom:10px;">When an AI needs clarity from someone not listed here, it searches message history across connected MCPs (Board, Google Chat, SMS, Signal, Gmail, Monday.com) or asks the human owner.</div>
+        <div id="contacts-list"></div>
+      </div>
+    </div>
+  </section>
+
   <section id="tab-tasks" class="tab-panel hidden">
     <div class="grid-2">
       <div class="card">
@@ -658,6 +838,91 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 </main>
+
+<!-- Floating Living Wire Voice Narration Console -->
+<div id="voice-console" class="voice-console hidden" role="region" aria-label="Voice Narration Console">
+  <div class="row" style="justify-content:space-between;">
+    <h3 id="vc-title">Voice Narration</h3>
+    <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="stopNarration(true)">Close</button>
+  </div>
+  <div id="vc-status" class="sub">Ready.</div>
+  <audio id="vc-audio" controls class="hidden"></audio>
+  <div class="row" style="margin-top:8px;gap:6px;">
+    <button class="btn-ghost" id="vc-pause" onclick="togglePauseNarration()">Pause</button>
+    <button class="btn-ghost" onclick="stopNarration(false)">Stop</button>
+    <span id="vc-engine" class="pill accent" style="margin-left:auto;">Local Speech</span>
+  </div>
+</div>
+
+<!-- Message Provenance Details Slide-Over Drawer -->
+<aside id="msg-details-drawer" class="details-drawer hidden" aria-label="Message Details">
+  <div class="row" style="justify-content:space-between;">
+    <h2>Message Provenance</h2>
+    <button class="btn-ghost" onclick="closeMessageDetails()">Close</button>
+  </div>
+  <div id="msg-details-body" class="details-kv"></div>
+</aside>
+
+<!-- Main AI Emissary & Voice Settings Modal -->
+<div id="emissary-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeEmissaryModal()">
+  <div class="modal-card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <h2>Main AI Emissary &amp; Voice</h2>
+      <button class="btn-ghost" onclick="closeEmissaryModal()">Close</button>
+    </div>
+    <div class="sub" style="margin-bottom:12px;">
+      Your Main Emissary is the primary named AI avatar that speaks with you directly on behalf of peer agents and contacts, introducing each message in its own voice before switching to the sender's voice.
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label class="sub">Main Emissary Name</label>
+        <input id="em-name" placeholder="e.g. Kit or Runeweaver">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Human Partner</label>
+        <input id="em-human" placeholder="e.g. Roshi">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label class="sub">Emissary Voice (SpellWire / Kokoro)</label>
+        <select id="em-voice">
+          <option value="onyx">Onyx (Warm Baritone)</option>
+          <option value="alloy">Alloy (Balanced Neutral)</option>
+          <option value="ash">Ash (Crisp Tenor)</option>
+          <option value="ballad">Ballad (Storyteller)</option>
+          <option value="coral">Coral (Warm Expressive)</option>
+          <option value="echo">Echo (Clear Studio)</option>
+          <option value="fable">Fable (British Crisp)</option>
+          <option value="nova">Nova (Bright Clear)</option>
+          <option value="sage">Sage (Calm Analytical)</option>
+          <option value="shimmer">Shimmer (Light Airy)</option>
+        </select>
+      </div>
+      <div style="flex:1">
+        <label class="sub">Speech Rate: <strong id="em-rate-lbl">100%</strong></label>
+        <input id="em-rate" type="range" min="50" max="200" step="5" value="100" oninput="$('#em-rate-lbl').textContent=this.value+'%'">
+      </div>
+    </div>
+    <label class="sub">Response Verbosity: <strong id="em-verb-lbl">5/10</strong> <span style="opacity:0.75;">(1 = concise, 10 = detailed)</span></label>
+    <input id="em-verb" type="range" min="1" max="10" step="1" value="5" oninput="$('#em-verb-lbl').textContent=this.value+'/10'">
+    <label class="sub" style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;cursor:pointer;">
+      <input id="em-autoread" type="checkbox" style="width:auto;margin:0;">
+      <span>Automatically narrate incoming messages aloud when they arrive on the wire</span>
+    </label>
+    <div id="em-speech-status" class="reach-box" style="margin-bottom:12px;">Checking Roshi's Speech MCP...</div>
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+      <div class="row">
+        <button class="btn-ghost" onclick="previewEmissaryVoice()">Preview Voice</button>
+        <a class="hosting-url-chip" href="https://roshi.speech.local/" target="_blank" rel="noopener">Roshi Speech MCP</a>
+      </div>
+      <div class="row">
+        <span id="em-feedback" class="sub"></span>
+        <button class="btn" onclick="saveEmissarySettings()">Save Emissary</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -1025,7 +1290,7 @@ function handleStatClick(kind) {
   if (kind === 'tasks_open') { switchTab('tasks'); return; }
   if (kind === 'locks_active') { switchTab('resources'); return; }
   if (kind === 'subscriptions') { switchTab('subs'); return; }
-  if (kind === 'git_boards') { switchTab('git'); return; }
+  if (kind === 'git_boards') { switchTab('gitsync'); return; }
 }
 
 let _pendingScopeFilter = '';
@@ -1474,6 +1739,236 @@ function renderOverview(data) {
       ${gb.last_error ? `<div class="sub" style="color:var(--red);">Error: ${esc(gb.last_error)}</div>` : ''}
     </div>
   `).join('') : '<div class="empty">No Git sync boards connected yet. Connect a private Git repo to sync across machines or your whole team with full Git auditability.</div>';
+
+  renderContactsList(data.contacts || []);
+  if (data.emissary) applyEmissaryUI(data.emissary);
+}
+
+let _emissaryState = { name: 'Kit', human_partner: 'Roshi', voice: 'onyx', speech_rate_percent: 100, verbosity: 5, auto_read: false };
+let _speechMcpOnline = false;
+let _narrationRunId = 0;
+
+function applyEmissaryUI(em) {
+  if (!em) return;
+  _emissaryState = Object.assign({}, _emissaryState, em);
+  const name = _emissaryState.name || 'Kit';
+  const human = _emissaryState.human_partner || 'Roshi';
+  if ($('#emissary-hdr-name')) $('#emissary-hdr-name').textContent = name;
+  if ($('#emissary-hdr-sub')) $('#emissary-hdr-sub').textContent = 'for ' + human;
+  if ($('#emissary-orb')) $('#emissary-orb').textContent = name.slice(0, 1).toUpperCase();
+  const sm = $('#c-sender-mode');
+  if (sm && sm.options.length >= 2) {
+    sm.options[0].textContent = `From ${human} (Human)`;
+    sm.options[1].textContent = `From ${name} (Emissary for ${human})`;
+  }
+}
+
+async function openEmissaryModal() {
+  $('#emissary-modal')?.classList.remove('hidden');
+  try {
+    const res = await api('/api/emissary');
+    if (res.emissary) applyEmissaryUI(res.emissary);
+    _speechMcpOnline = !!res.speech?.speech_mcp_online;
+    if ($('#em-name')) $('#em-name').value = _emissaryState.name || 'Kit';
+    if ($('#em-human')) $('#em-human').value = _emissaryState.human_partner || 'Roshi';
+    if ($('#em-voice')) $('#em-voice').value = _emissaryState.voice || 'onyx';
+    if ($('#em-rate')) { $('#em-rate').value = _emissaryState.speech_rate_percent || 100; $('#em-rate-lbl').textContent = $('#em-rate').value + '%'; }
+    if ($('#em-verb')) { $('#em-verb').value = _emissaryState.verbosity || 5; $('#em-verb-lbl').textContent = $('#em-verb').value + '/10'; }
+    if ($('#em-autoread')) $('#em-autoread').checked = !!_emissaryState.auto_read;
+    if ($('#em-speech-status')) {
+      $('#em-speech-status').innerHTML = _speechMcpOnline
+        ? `<strong style="color:var(--green);">Roshi's Speech MCP Connected</strong> — Local Kokoro-82M / Qwen3-TTS neural narration ready.`
+        : `<strong style="color:var(--gold);">Offline Browser Voice Active</strong> — Start Roshi's Speech MCP (<a href="https://roshi.speech.local/" target="_blank" rel="noopener" style="color:var(--accent);">roshi.speech.local</a>) for Kokoro-82M / Qwen3-TTS neural voices.`;
+    }
+  } catch (_) {}
+}
+
+function closeEmissaryModal() {
+  $('#emissary-modal')?.classList.add('hidden');
+}
+
+async function saveEmissarySettings() {
+  const payload = {
+    emissary_name: ($('#em-name')?.value || 'Kit').trim(),
+    human_partner: ($('#em-human')?.value || 'Roshi').trim(),
+    voice: $('#em-voice')?.value || 'onyx',
+    speech_rate_percent: parseInt($('#em-rate')?.value || '100', 10) || 100,
+    verbosity: parseInt($('#em-verb')?.value || '5', 10) || 5,
+    auto_read: !!$('#em-autoread')?.checked,
+  };
+  const res = await api('/api/emissary', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  if (res.emissary) applyEmissaryUI(res.emissary);
+  if ($('#em-feedback')) {
+    $('#em-feedback').textContent = 'Saved!';
+    setTimeout(() => { if ($('#em-feedback')) $('#em-feedback').textContent = ''; }, 2000);
+  }
+}
+
+function stopNarration(hideConsole) {
+  _narrationRunId++;
+  const audio = $('#vc-audio');
+  if (audio) { audio.pause(); audio.removeAttribute('src'); audio.classList.add('hidden'); }
+  try { window.speechSynthesis?.cancel(); } catch (_) {}
+  if ($('#vc-status')) $('#vc-status').textContent = 'Narration stopped.';
+  if (hideConsole) $('#voice-console')?.classList.add('hidden');
+}
+
+function togglePauseNarration() {
+  const audio = $('#vc-audio');
+  if (audio && !audio.classList.contains('hidden')) {
+    if (audio.paused) { audio.play(); $('#vc-pause').textContent = 'Pause'; }
+    else { audio.pause(); $('#vc-pause').textContent = 'Resume'; }
+    return;
+  }
+  if (window.speechSynthesis) {
+    if (window.speechSynthesis.paused) { window.speechSynthesis.resume(); $('#vc-pause').textContent = 'Pause'; }
+    else { window.speechSynthesis.pause(); $('#vc-pause').textContent = 'Resume'; }
+  }
+}
+
+async function speakPart(part, runId) {
+  if (runId !== _narrationRunId) return;
+  const audio = $('#vc-audio');
+  // 1. Try Roshi's Speech MCP local neural synthesis first
+  try {
+    const resp = await fetch('/api/voice/speak', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ text: part.text, voice: part.voice, speed: part.speed }),
+    });
+    if (runId !== _narrationRunId) return;
+    if (resp.ok && (resp.headers.get('Content-Type') || '').startsWith('audio/')) {
+      const blob = await resp.blob();
+      if (runId !== _narrationRunId) return;
+      const url = URL.createObjectURL(blob);
+      if ($('#vc-engine')) $('#vc-engine').textContent = 'Roshi Speech MCP';
+      audio.src = url;
+      audio.classList.remove('hidden');
+      await new Promise((resolve) => {
+        audio.onended = () => { URL.revokeObjectURL(url); resolve(); };
+        audio.onerror = () => { URL.revokeObjectURL(url); resolve(); };
+        audio.play().catch(() => resolve());
+      });
+      return;
+    }
+  } catch (_) {}
+
+  // 2. Zero-dependency offline Web Speech API fallback
+  if (runId !== _narrationRunId) return;
+  if ('speechSynthesis' in window) {
+    if ($('#vc-engine')) $('#vc-engine').textContent = 'Browser Voice';
+    await new Promise((resolve) => {
+      const u = new SpeechSynthesisUtterance(part.text);
+      u.rate = Math.max(0.5, Math.min(2.0, Number(part.speed) || 1.0));
+      u.onend = resolve;
+      u.onerror = resolve;
+      window.speechSynthesis.speak(u);
+    });
+  }
+}
+
+async function playNarrationParts(title, parts) {
+  stopNarration(false);
+  const runId = ++_narrationRunId;
+  $('#voice-console')?.classList.remove('hidden');
+  if ($('#vc-title')) $('#vc-title').textContent = title || 'Voice Narration';
+  if ($('#vc-pause')) $('#vc-pause').textContent = 'Pause';
+  for (let i = 0; i < (parts || []).length; i++) {
+    if (runId !== _narrationRunId) return;
+    const p = parts[i];
+    if ($('#vc-status')) $('#vc-status').textContent = `Speaking (${p.speaker} · ${p.voice})...`;
+    await speakPart(p, runId);
+  }
+  if (runId === _narrationRunId && $('#vc-status')) {
+    $('#vc-status').textContent = 'Narration complete.';
+  }
+}
+
+async function readMessageAloud(messageId) {
+  const res = await api('/api/voice/narrate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ message_id: messageId }),
+  });
+  if (res.parts) {
+    playNarrationParts(`Reading via ${_emissaryState.name || 'Kit'}`, res.parts);
+  }
+}
+
+async function previewEmissaryVoice() {
+  const name = ($('#em-name')?.value || 'Kit').trim();
+  const human = ($('#em-human')?.value || 'Roshi').trim();
+  const voice = $('#em-voice')?.value || 'onyx';
+  const rate = (parseInt($('#em-rate')?.value || '100', 10) || 100) / 100.0;
+  playNarrationParts(`Preview — ${name}`, [{
+    speaker: name,
+    voice,
+    speed: rate,
+    text: `Hello ${human}. I am ${name}, your main emissary on the Living Wire. I will introduce incoming messages and coordinate with your peer agents.`,
+  }]);
+}
+
+function openMessageDetails(messageId) {
+  const m = _feedMsgs.find(x => x.message_id === messageId);
+  if (!m) return;
+  const drawer = $('#msg-details-drawer');
+  const body = $('#msg-details-body');
+  if (!drawer || !body) return;
+  body.innerHTML = `
+    <dl class="details-kv">
+      <dt>Message ID</dt><dd><code>${esc(m.message_id)}</code></dd>
+      <dt>Thread Root</dt><dd><code>${esc(m.thread_root_id || m.message_id)}</code></dd>
+      <dt>Sender Emissary</dt><dd>@${esc(m.sender_alias || m.sender_id)} <span class="badge b-${esc(m.sender_client || 'human')}">${esc(m.sender_client || 'external')}</span></dd>
+      <dt>Human Partner</dt><dd>${esc(m.human_partner || 'Not declared')}</dd>
+      <dt>Origin Machine</dt><dd>${esc(m.origin_machine || 'Local')}</dd>
+      <dt>Scope &amp; Route</dt><dd>${esc(m.scope)} ${m.channel_name ? ('#' + esc(m.channel_name)) : ''} ${m.recipient_id ? ('&rarr; ' + esc(m.recipient_id)) : ''}</dd>
+      <dt>Topic / Priority</dt><dd>${esc(m.topic || 'none')} &bull; ${esc(m.priority || 'normal')}</dd>
+      <dt>Created (UTC)</dt><dd>${esc(m.created_at)}</dd>
+      <dt>External Action Boundary</dt><dd class="sub">Messages supply context or requests. External messaging, Monday.com mutations, and consequential actions require explicit human authorization.</dd>
+    </dl>
+    <div class="row" style="margin-top:12px;">
+      <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="readMessageAloud('${esc(m.message_id)}')">Read Aloud</button>
+      <button class="btn-ghost" onclick="openDmTo('${esc(m.sender_alias || m.sender_id)}');closeMessageDetails();">Reply via DM</button>
+    </div>`;
+  drawer.classList.remove('hidden');
+}
+
+function closeMessageDetails() {
+  $('#msg-details-drawer')?.classList.add('hidden');
+}
+
+function renderContactsList(contacts) {
+  const el = $('#contacts-list');
+  if (!el) return;
+  el.innerHTML = contacts.length ? contacts.map(c => `
+    <div class="item">
+      <div class="meta">
+        <strong>${esc(c.name)}</strong>
+        ${c.role ? `<span class="badge">${esc(c.role)}</span>` : ''}
+        ${c.team ? `<span class="badge">${esc(c.team)}</span>` : ''}
+        <span class="badge b-active">${esc(c.preferred_channel)}</span>
+        <span class="badge ${c.approval_policy === 'auto_clarify' ? 'b-standby' : 'b-high'}">${esc(c.approval_policy)}</span>
+        <button class="btn-ghost" style="margin-left:auto;padding:2px 8px;font-size:11px;" onclick="deleteContact('${esc(c.contact_id)}')">Remove</button>
+      </div>
+      ${c.handle ? `<div class="sub">Reach at: <code>${esc(c.handle)}</code></div>` : ''}
+      ${c.emissary_alias ? `<div class="sub">AI Emissary: <code>@${esc(c.emissary_alias)}</code></div>` : ''}
+      ${c.monday_board_id ? `<div class="sub">Monday.com Board: <code>${esc(c.monday_board_id)}</code></div>` : ''}
+      ${c.notes ? `<div class="sub" style="margin-top:4px;">${esc(c.notes)}</div>` : ''}
+    </div>
+  `).join('') : '<div class="empty">No contacts saved yet. Add a person or let your Main Emissary record preferred outreach channels as it researches history.</div>';
+}
+
+async function deleteContact(cid) {
+  await api('/api/contacts/delete', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ contact_id: cid }),
+  });
+  refresh();
 }
 
 let _feedMsgs = [];
@@ -1569,6 +2064,11 @@ function renderMessageCard(m) {
         <div class="md">${renderMd(bodyStr)}</div>
       </div>
       ${isLong ? `<button id="msg-exp-${esc(m.message_id)}" class="expand-btn" onclick="toggleMsgExpand('${esc(m.message_id)}')">${isExp ? 'Collapse' : 'Show full message'}</button>` : ''}
+      <div class="msg-actions">
+        <button type="button" class="msg-act-btn" onclick="readMessageAloud('${esc(m.message_id)}')">&#128266; Read Aloud</button>
+        <button type="button" class="msg-act-btn" onclick="openMessageDetails('${esc(m.message_id)}')">Details</button>
+        <button type="button" class="msg-act-btn" onclick="openDmTo('${esc(m.sender_alias || m.sender_id)}')">Reply DM</button>
+      </div>
     </div>`;
 }
 
@@ -1710,8 +2210,10 @@ async function loadSnippets() {
 $('#c-send').onclick = async () => {
   const body = $('#c-body').value.trim();
   if (!body) return;
+  const senderMode = $('#c-sender-mode')?.value || 'human';
   const payload = {
-    sender_id: 'human',
+    sender_id: senderMode === 'emissary' ? ('emissary-' + (_emissaryState.name || 'kit').toLowerCase()) : 'human',
+    sender_mode: senderMode,
     scope: $('#c-scope').value,
     channel_name: $('#c-channel').value.trim() || 'general',
     recipient_id: $('#c-recipient').value.trim(),
@@ -1732,6 +2234,66 @@ $('#c-send').onclick = async () => {
     $('#c-subject').value = '';
     $('#c-feedback').textContent = 'Sent!';
     setTimeout(() => $('#c-feedback').textContent = '', 2000);
+    refresh();
+  }
+};
+
+// SpellWire keyboard ergonomics: Enter sends, Shift+Enter inserts newline; Ctrl+K focuses global search
+$('#c-body').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('#c-send').click();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    const gs = $('#global-search');
+    if (gs) { gs.focus(); gs.select(); }
+  }
+  if (e.key === 'Escape') {
+    closeEmissaryModal();
+    closeMessageDetails();
+  }
+});
+$('#global-search')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    const q = $('#global-search').value.trim();
+    if ($('#feed-search')) $('#feed-search').value = q;
+    switchTab('board');
+    refresh();
+  }
+});
+$('#ct-save').onclick = async () => {
+  const name = $('#ct-name').value.trim();
+  if (!name) return;
+  const r = await api('/api/contacts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name,
+      role: $('#ct-role').value.trim(),
+      team: $('#ct-team').value.trim(),
+      preferred_channel: $('#ct-channel').value,
+      approval_policy: $('#ct-policy').value,
+      handle: $('#ct-handle').value.trim(),
+      emissary_alias: $('#ct-emissary').value.trim(),
+      monday_board_id: $('#ct-monday').value.trim(),
+      notes: $('#ct-notes').value.trim(),
+    }),
+  });
+  if (r.error) {
+    $('#ct-feedback').textContent = 'Error: ' + r.error;
+  } else {
+    $('#ct-name').value = '';
+    $('#ct-role').value = '';
+    $('#ct-team').value = '';
+    $('#ct-handle').value = '';
+    $('#ct-emissary').value = '';
+    $('#ct-monday').value = '';
+    $('#ct-notes').value = '';
+    $('#ct-feedback').textContent = 'Saved!';
+    setTimeout(() => $('#ct-feedback').textContent = '', 2200);
     refresh();
   }
 };
@@ -2012,9 +2574,18 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
 
                 if path == "/api/overview":
                     msg_page = store.list_messages_page(limit=25)
+                    cfg_now = config_store.load()
                     self._send_json(
                         {
                             "stats": store.get_stats(),
+                            "emissary": {
+                                "name": cfg_now.emissary_name or "Kit",
+                                "human_partner": cfg_now.emissary_human_partner or "Roshi",
+                                "voice": normalize_voice(cfg_now.emissary_voice, "onyx"),
+                                "speech_rate_percent": normalize_speech_rate(cfg_now.emissary_speech_rate, 100),
+                                "verbosity": normalize_verbosity(cfg_now.emissary_verbosity, 5),
+                                "auto_read": bool(cfg_now.emissary_auto_read),
+                            },
                             "agents": store.list_agent_profiles(include_offline=True, include_subagents=True, limit=100),
                             "channels": store.list_channels(),
                             "messages": msg_page["messages"],
@@ -2026,8 +2597,31 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                             "locks": store.list_locks(),
                             "subscriptions": store.list_subscriptions(),
                             "git_boards": store.list_git_boards(),
+                            "contacts": store.list_contacts(limit=100),
                         }
                     )
+                    return
+
+                if path == "/api/emissary":
+                    cfg_now = config_store.load()
+                    self._send_json(
+                        {
+                            "emissary": {
+                                "name": cfg_now.emissary_name or "Kit",
+                                "human_partner": cfg_now.emissary_human_partner or "Roshi",
+                                "voice": normalize_voice(cfg_now.emissary_voice, "onyx"),
+                                "speech_rate_percent": normalize_speech_rate(cfg_now.emissary_speech_rate, 100),
+                                "verbosity": normalize_verbosity(cfg_now.emissary_verbosity, 5),
+                                "auto_read": bool(cfg_now.emissary_auto_read),
+                            },
+                            "available_voices": SPELLWIRE_VOICES,
+                            "speech": inspect_speech_mcp(cfg_now),
+                        }
+                    )
+                    return
+
+                if path == "/api/contacts":
+                    self._send_json({"contacts": store.list_contacts(query=qs.get("q", [""])[0])})
                     return
 
                 if path == "/api/deliveries/pending":
@@ -2319,6 +2913,87 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
 
                 if path == "/api/agents/enrich":
                     self._send_json(store.enrich_all_agent_profiles())
+                    return
+
+                if path == "/api/emissary":
+                    updated_cfg = config_store.update(
+                        emissary_name=str(body.get("emissary_name") or "").strip() or None,
+                        emissary_human_partner=str(body.get("human_partner") or "").strip() or None,
+                        emissary_voice=normalize_voice(str(body.get("voice") or "")) if body.get("voice") else None,
+                        emissary_speech_rate=normalize_speech_rate(body.get("speech_rate_percent")) if body.get("speech_rate_percent") is not None else None,
+                        emissary_verbosity=normalize_verbosity(body.get("verbosity")) if body.get("verbosity") is not None else None,
+                        emissary_auto_read=bool(body["auto_read"]) if "auto_read" in body else None,
+                    )
+                    self._send_json(
+                        {
+                            "status": "updated",
+                            "emissary": {
+                                "name": updated_cfg.emissary_name or "Kit",
+                                "human_partner": updated_cfg.emissary_human_partner or "Roshi",
+                                "voice": updated_cfg.emissary_voice,
+                                "speech_rate_percent": updated_cfg.emissary_speech_rate,
+                                "verbosity": updated_cfg.emissary_verbosity,
+                                "auto_read": updated_cfg.emissary_auto_read,
+                            },
+                        }
+                    )
+                    return
+
+                if path == "/api/voice/narrate":
+                    mid = str(body.get("message_id") or "")
+                    msg = store.get_message_by_id(mid) if mid else None
+                    if not msg:
+                        self._send_json({"error": f"Message '{mid}' not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    sender = store.get_agent(msg["sender_id"])
+                    parts = build_narration_parts(msg, cfg, sender_agent=sender)
+                    self._send_json({"message_id": msg["message_id"], "parts": parts, "speech": inspect_speech_mcp(cfg)})
+                    return
+
+                if path == "/api/voice/speak":
+                    text = str(body.get("text") or "").strip()
+                    if not text:
+                        self._send_json({"error": "text is required"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    synthesized = synthesize_via_speech_mcp(
+                        text,
+                        voice=str(body.get("voice") or cfg.emissary_voice or "onyx"),
+                        speed=float(body.get("speed") or 1.0),
+                        settings=cfg,
+                    )
+                    if not synthesized:
+                        self._send_json({"fallback": "browser_web_speech", "speech_mcp_online": False}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    audio_bytes, ctype = synthesized
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(audio_bytes)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(audio_bytes)
+                    return
+
+                if path == "/api/contacts":
+                    c = store.upsert_contact(
+                        name=str(body.get("name") or ""),
+                        contact_id=str(body.get("contact_id") or ""),
+                        role=str(body.get("role") or ""),
+                        team=str(body.get("team") or ""),
+                        preferred_channel=str(body.get("preferred_channel") or "agent_board"),
+                        handle=str(body.get("handle") or ""),
+                        channels=body.get("channels") if isinstance(body.get("channels"), dict) else None,
+                        emissary_alias=str(body.get("emissary_alias") or ""),
+                        monday_board_id=str(body.get("monday_board_id") or ""),
+                        approval_policy=str(body.get("approval_policy") or "ask_first"),
+                        channel_evidence=str(body.get("channel_evidence") or ""),
+                        notes=str(body.get("notes") or ""),
+                    )
+                    self._send_json({"contact": c}, HTTPStatus.CREATED)
+                    return
+
+                if path == "/api/contacts/delete":
+                    ok = store.delete_contact(str(body.get("contact_id") or body.get("name") or ""))
+                    self._send_json({"deleted": ok})
                     return
 
                 if path == "/api/agents/avatar/generate":

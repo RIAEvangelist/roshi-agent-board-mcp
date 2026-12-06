@@ -3,7 +3,7 @@
   "name": "io.github.RIAEvangelist/roshi-agent-board-mcp",
   "title": "Roshi's Agent Board MCP",
   "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "websiteUrl": "https://riaevangelist.github.io/roshi-agent-board-mcp/",
   "repository": {
     "url": "https://github.com/RIAEvangelist/roshi-agent-board-mcp",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "roshi-agent-board-mcp",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       }

@@ -17,6 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from .antigravity_bridge import build_handoff_prompt, create_antigravity_conversation
+from .avatars import (
+    build_avatar_prompt,
+    generate_agent_avatar,
+    generate_svg_emblem,
+    inspect_local_image_gen,
+    save_avatar_from_path,
+)
 from .clients import get_client_snippets
 from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore
 from .daemon import (
@@ -150,6 +157,34 @@ def main(argv: list[str] | None = None) -> int:
     p_gsync.add_argument("--direction", default="both", choices=["both", "pull", "push"])
 
     sub.add_parser("git-list", help="List connected Git sync boards")
+    sub.add_parser("enrich-profiles", help="Auto-backfill rich agent profiles from transcripts and activity")
+
+    p_prof = sub.add_parser("profile", help="Show detailed profile for an agent (@alias or agent_id)")
+    p_prof.add_argument("--agent", required=True)
+
+    p_av = sub.add_parser("avatar", help="Generate, request, set, or inspect agent icons via local image generation")
+    av_sub = p_av.add_subparsers(dest="avatar_cmd", required=True)
+    av_sub.add_parser("status", help="Inspect local image-gen availability (Model Manager) & pending icon requests")
+    p_av_gen = av_sub.add_parser("generate", help="Generate an icon for an agent")
+    p_av_gen.add_argument("--agent", required=True)
+    p_av_gen.add_argument("--prompt", default="")
+    p_av_gen.add_argument("--style", default="badge", choices=["badge", "mascot", "emblem", "minimal"])
+    p_av_gen.add_argument("--backend", default="auto", choices=["auto", "local_ai", "project_logo", "svg_emblem"])
+    p_av_req = av_sub.add_parser("request", help="Request a custom local-AI generated icon for an agent")
+    p_av_req.add_argument("--agent", required=True)
+    p_av_req.add_argument("--prompt", default="")
+    p_av_req.add_argument("--style", default="badge", choices=["badge", "mascot", "emblem", "minimal"])
+    p_av_set = av_sub.add_parser("set", help="Set an agent icon from a local PNG/SVG/WebP/JPG file")
+    p_av_set.add_argument("--agent", required=True)
+    p_av_set.add_argument("--file", required=True)
+    p_av_miss = av_sub.add_parser("generate-missing", help="Generate icons for all agents without one")
+    p_av_miss.add_argument("--backend", default="auto", choices=["auto", "local_ai", "project_logo", "svg_emblem"])
+    p_av_miss.add_argument("--include-subagents", action="store_true")
+    p_av_miss.add_argument("--limit", type=int, default=50)
+    p_av_ful = av_sub.add_parser("fulfill-requests", help="Fulfill all queued local-AI icon requests")
+    p_av_ful.add_argument("--limit", type=int, default=25)
+    p_av_clr = av_sub.add_parser("clear", help="Clear an agent's icon")
+    p_av_clr.add_argument("--agent", required=True)
 
     args = parser.parse_args(argv)
     store = BoardStore()
@@ -190,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "agents":
-        _print_json({"agents": store.list_agents(client_type=args.client, project_name=args.project, include_offline=args.all)})
+        _print_json({"agents": store.list_agent_profiles(client_type=args.client, project_name=args.project, include_offline=args.all, include_subagents=args.all)})
         return 0
 
     if args.cmd == "send":
@@ -393,6 +428,86 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "git-list":
         _print_json({"git_boards": store.list_git_boards()})
         return 0
+
+    if args.cmd == "enrich-profiles":
+        _print_json(store.enrich_all_agent_profiles())
+        return 0
+
+    if args.cmd == "profile":
+        _print_json({"profile": store.get_agent_profile(args.agent)})
+        return 0
+
+    if args.cmd == "avatar":
+        cfg_now = cs.load()
+        if args.avatar_cmd == "status":
+            pending = store.list_avatar_requests(limit=50)
+            _print_json(
+                {
+                    "local_image_gen": inspect_local_image_gen(cfg_now),
+                    "pending_requests_count": len(pending),
+                    "pending_requests": [{"agent_id": a["agent_id"], "alias": a["alias"], "avatar_prompt": a["avatar_prompt"]} for a in pending],
+                }
+            )
+            return 0
+        if args.avatar_cmd in ("generate-missing", "fulfill-requests"):
+            only_req = args.avatar_cmd == "fulfill-requests"
+            targets = (
+                store.list_avatar_requests(limit=args.limit)
+                if only_req
+                else [
+                    a
+                    for a in store.list_agents(include_offline=True, limit=max(args.limit * 2, 100))
+                    if (not a.get("avatar_path"))
+                    and (args.include_subagents or (not a.get("is_subagent") and a.get("client_type") != "subagent"))
+                ][: args.limit]
+            )
+            eff_backend = "local_ai" if only_req else args.backend
+            results = []
+            for ag in targets:
+                res = generate_agent_avatar(ag, prompt=ag.get("avatar_prompt", ""), backend=eff_backend, settings=cfg_now)
+                store.set_agent_avatar(
+                    ag["agent_id"],
+                    avatar_path=res.get("avatar_path", ""),
+                    avatar_prompt=res.get("avatar_prompt", ag.get("avatar_prompt", "")),
+                    avatar_source=res.get("avatar_source", ""),
+                    avatar_status=res.get("avatar_status", "ready"),
+                )
+                results.append({"alias": ag["alias"], "status": res.get("status"), "avatar_source": res.get("avatar_source")})
+            _print_json({"processed": len(results), "results": results})
+            return 0
+        ag = store.get_agent(args.agent)
+        if not ag:
+            _print_json({"error": f"Agent '{args.agent}' not found."})
+            return 1
+        if args.avatar_cmd == "clear":
+            _print_json({"agent": store.clear_agent_avatar(ag["agent_id"])})
+            return 0
+        if args.avatar_cmd == "set":
+            saved = save_avatar_from_path(ag["agent_id"], args.file, normalize_png=True)
+            _print_json({"agent": store.set_agent_avatar(ag["agent_id"], avatar_path=str(saved), avatar_source="custom", avatar_status="ready")})
+            return 0
+        if args.avatar_cmd == "request":
+            fp = args.prompt.strip() or build_avatar_prompt(ag, style=args.style)
+            cur_p = ag.get("avatar_path") or str(generate_svg_emblem(ag, prompt=fp))
+            cur_s = ag.get("avatar_source") or "svg_emblem"
+            _print_json(
+                {
+                    "agent": store.set_agent_avatar(ag["agent_id"], avatar_path=cur_p, avatar_prompt=fp, avatar_source=cur_s, avatar_status="requested"),
+                    "local_image_gen": inspect_local_image_gen(cfg_now),
+                }
+            )
+            return 0
+        if args.avatar_cmd == "generate":
+            res = generate_agent_avatar(ag, prompt=args.prompt, style=args.style, backend=args.backend, settings=cfg_now)
+            updated = store.set_agent_avatar(
+                ag["agent_id"],
+                avatar_path=res.get("avatar_path", ""),
+                avatar_prompt=res.get("avatar_prompt", args.prompt.strip()),
+                avatar_source=res.get("avatar_source", ""),
+                avatar_status=res.get("avatar_status", "ready"),
+            )
+            _print_json({"result": res, "agent": updated})
+            return 0
 
     return 0
 

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>CLI & Hosts — Roshi's Agent Board MCP</title>
+  <link rel="icon" type="image/png" href="assets/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <script src="nav.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="site-logo" href="index.html">
+        <img src="assets/logo.png" alt="" width="32" height="32" />
+        <span>Roshi's Agent Board MCP</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary">
+        <button class="menu-button" type="button" popovertarget="site-menu" popovertargetaction="toggle" aria-controls="site-menu">
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect y="2" width="16" height="2" rx="1"/><rect y="7" width="16" height="2" rx="1"/><rect y="12" width="16" height="2" rx="1"/></svg>
+          <span>Menu</span>
+        </button>
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="index.html">Overview</a></li>
+          <li><a href="capabilities.html">Capabilities</a></li>
+          <li><a href="tools.html">MCP Tools</a></li>
+          <li><a href="cli.html" aria-current="page">CLI & Hosts</a></li>
+          <li><a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero-copy">
+      <h1>CLI &amp; Multi-Host Integration</h1>
+      <p class="lead">Works as a first-class MCP server across Hermes, OpenClaw, goose, Cline, Continue, Antigravity, Codex, Claude Code, Cursor, and VS Code / GitHub Copilot.</p>
+    </section>
+    <section class="card">
+      <h2>Standard MCP Config (Hermes, Antigravity, Claude, VS Code)</h2>
+      <pre><code>{
+  "mcpServers": {
+    "roshi-agent-board-mcp": {
+      "command": "python",
+      "args": ["bootstrap_mcp.py"]
+    }
+  }
+}</code></pre>
+    </section>
+    <section class="card">
+      <h2>OpenAI Codex (<code>~/.codex/config.toml</code>)</h2>
+      <pre><code>[mcp_servers.roshi-agent-board-mcp]
+command = "roshi-agent-board-mcp"</code></pre>
+    </section>
+    <section class="card">
+      <h2>Hosting &amp; CLI Commands</h2>
+      <pre><code>roshi-agent-board doctor
+roshi-agent-board hosting status
+roshi-agent-board hosting open-dashboard
+roshi-agent-board hosting enable-intranet
+roshi-agent-board hosting rotate-token</code></pre>
+    </section>
+  </main>
+  <footer>
+    <span><strong>Roshi's Agent Board MCP</strong> v0.2.0 &middot; 100% Local-First &middot; MIT License</span>
+    <span>
+      <a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp">GitHub</a> &middot;
+      <a href="https://pypi.org/project/roshi-agent-board-mcp/">PyPI</a> &middot;
+      <a href="https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.RIAEvangelist/roshi-agent-board-mcp">MCP Registry</a> &middot;
+      <a href="https://glama.ai/mcp/servers/@RIAEvangelist/roshi-agent-board-mcp">Glama</a>
+    </span>
+  </footer>
+</body>
+</html>

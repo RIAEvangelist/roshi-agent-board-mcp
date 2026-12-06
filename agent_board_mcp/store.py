@@ -13,6 +13,7 @@ import re
 import socket
 import sqlite3
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -100,6 +101,18 @@ CREATE TABLE IF NOT EXISTS agents (
     transcript_path TEXT NOT NULL DEFAULT '',
     human_partner TEXT NOT NULL DEFAULT '',
     machine_id TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    current_task TEXT NOT NULL DEFAULT '',
+    recent_activities_json TEXT NOT NULL DEFAULT '[]',
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    avatar_path TEXT NOT NULL DEFAULT '',
+    avatar_prompt TEXT NOT NULL DEFAULT '',
+    avatar_source TEXT NOT NULL DEFAULT '',
+    avatar_status TEXT NOT NULL DEFAULT '',
+    avatar_updated_at TEXT NOT NULL DEFAULT '',
+    voice_name TEXT NOT NULL DEFAULT '',
+    speech_rate_percent INTEGER NOT NULL DEFAULT 100,
+    verbosity INTEGER NOT NULL DEFAULT 5,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     stop_continuations INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -281,6 +294,25 @@ CREATE TABLE IF NOT EXISTS git_boards (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS contacts (
+    contact_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    team TEXT NOT NULL DEFAULT '',
+    preferred_channel TEXT NOT NULL DEFAULT 'agent_board',
+    handle TEXT NOT NULL DEFAULT '',
+    channels_json TEXT NOT NULL DEFAULT '{}',
+    emissary_alias TEXT NOT NULL DEFAULT '',
+    monday_board_id TEXT NOT NULL DEFAULT '',
+    approval_policy TEXT NOT NULL DEFAULT 'ask_first',
+    channel_evidence TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
+
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     event_type TEXT NOT NULL,
@@ -310,7 +342,98 @@ CREATE VIRTUAL TABLE IF NOT EXISTS resources_fts USING fts5(
     content,
     tags
 );
+
+CREATE VIRTUAL TABLE IF NOT EXISTS agents_fts USING fts5(
+    agent_id UNINDEXED,
+    alias,
+    display_name,
+    project_name,
+    role,
+    bio,
+    current_task,
+    capabilities
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
+    task_id UNINDEXED,
+    title,
+    description,
+    project_name,
+    result_summary
+);
 """
+
+
+def compact_agent_profile(agent: dict[str, Any]) -> dict[str, Any]:
+    """Return a high-signal, low-token agent profile (~55-75 tokens vs ~525 tokens verbose)."""
+    focus = (agent.get("current_task") or agent.get("summary") or agent.get("last_message_preview") or "").strip()
+    if len(focus) > 140:
+        focus = focus[:137].rstrip() + "..."
+    out: dict[str, Any] = {
+        "alias": agent.get("alias", ""),
+        "display_name": agent.get("display_name", ""),
+        "client": agent.get("client_type", ""),
+        "status": agent.get("status", ""),
+        "reachability": agent.get("reachability", ""),
+    }
+    if agent.get("project_name"):
+        out["project"] = agent["project_name"]
+    if agent.get("role"):
+        out["role"] = agent["role"]
+    if focus:
+        out["focus"] = focus
+    if agent.get("capabilities"):
+        out["capabilities"] = agent["capabilities"]
+    if agent.get("active_tasks"):
+        out["active_tasks"] = [
+            f"{t.get('task_id')}:{t.get('status')}:{str(t.get('title', ''))[:60]}"
+            for t in agent["active_tasks"][:3]
+        ]
+    if agent.get("active_locks"):
+        out["locks"] = [lk.get("resource_key", "") for lk in agent["active_locks"][:5]]
+    if agent.get("unread_count"):
+        out["unread"] = agent["unread_count"]
+    if agent.get("avatar_url"):
+        out["avatar_url"] = agent["avatar_url"]
+    if agent.get("avatar_status") == "requested":
+        out["avatar_status"] = "requested"
+    out["agent_id"] = agent.get("agent_id", "")
+    return out
+
+
+def compact_message(msg: dict[str, Any], *, max_body_chars: int = 800) -> dict[str, Any]:
+    """Return a clean, token-efficient message envelope preserving full readability and provenance IDs."""
+    body = str(msg.get("body") or "")
+    truncated = len(body) > max_body_chars
+    body_out = (body[: max_body_chars - 3].rstrip() + "...") if truncated else body
+    out: dict[str, Any] = {
+        "message_id": msg.get("message_id", ""),
+        "from": f"@{msg.get('sender_alias', '')}" + (f"/{msg['sender_client']}" if msg.get("sender_client") else ""),
+        "scope": msg.get("scope", ""),
+        "body": body_out,
+        "created_at": msg.get("created_at", ""),
+    }
+    if msg.get("channel_name"):
+        out["channel"] = f"#{msg['channel_name']}"
+    if msg.get("topic"):
+        out["topic"] = msg["topic"]
+    if msg.get("priority") and msg["priority"] != "normal":
+        out["priority"] = msg["priority"]
+    if msg.get("subject"):
+        out["subject"] = msg["subject"]
+    if msg.get("reply_to"):
+        out["reply_to"] = msg["reply_to"]
+    if msg.get("attachments"):
+        out["attachments"] = msg["attachments"]
+    if msg.get("delivery_state"):
+        out["state"] = msg["delivery_state"]
+    if msg.get("match_reason"):
+        out["match"] = msg["match_reason"]
+    if msg.get("delivery_mode") and msg["delivery_mode"] != "hook_inject":
+        out["delivery_mode"] = msg["delivery_mode"]
+    if truncated:
+        out["truncated"] = True
+    return out
 
 
 class BoardStore:
@@ -340,6 +463,18 @@ class BoardStore:
         migrations = [
             ("agents", "human_partner", "TEXT NOT NULL DEFAULT ''"),
             ("agents", "machine_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "bio", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "current_task", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "recent_activities_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("agents", "is_subagent", "INTEGER NOT NULL DEFAULT 0"),
+            ("agents", "avatar_path", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "avatar_prompt", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "avatar_source", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "avatar_status", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "avatar_updated_at", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "voice_name", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "speech_rate_percent", "INTEGER NOT NULL DEFAULT 100"),
+            ("agents", "verbosity", "INTEGER NOT NULL DEFAULT 5"),
             ("messages", "sync_board", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "origin_machine", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "human_partner", "TEXT NOT NULL DEFAULT ''"),
@@ -365,6 +500,51 @@ class BoardStore:
                     """,
                     (ch_name, desc, now),
                 )
+            self._backfill_fts_conn(conn)
+
+    def _sync_agent_fts_conn(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        caps = " ".join(str(c) for c in _json_loads(row["capabilities_json"], []))
+        conn.execute("DELETE FROM agents_fts WHERE agent_id = ?", (row["agent_id"],))
+        conn.execute(
+            """
+            INSERT INTO agents_fts (agent_id, alias, display_name, project_name, role, bio, current_task, capabilities)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                row["agent_id"],
+                row["alias"],
+                row["display_name"],
+                row["project_name"],
+                row["role"],
+                row["bio"],
+                row["current_task"],
+                caps,
+            ),
+        )
+
+    def _sync_task_fts_conn(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        conn.execute("DELETE FROM tasks_fts WHERE task_id = ?", (row["task_id"],))
+        conn.execute(
+            """
+            INSERT INTO tasks_fts (task_id, title, description, project_name, result_summary)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                row["task_id"],
+                row["title"],
+                row["description"],
+                row["project_name"],
+                row["result_summary"],
+            ),
+        )
+
+    def _backfill_fts_conn(self, conn: sqlite3.Connection) -> None:
+        if conn.execute("SELECT COUNT(*) FROM agents_fts").fetchone()[0] == 0:
+            for r in conn.execute("SELECT * FROM agents").fetchall():
+                self._sync_agent_fts_conn(conn, r)
+        if conn.execute("SELECT COUNT(*) FROM tasks_fts").fetchone()[0] == 0:
+            for r in conn.execute("SELECT * FROM tasks").fetchall():
+                self._sync_task_fts_conn(conn, r)
 
     def _emit_event(
         self,
@@ -399,6 +579,14 @@ class BoardStore:
     # ------------------------------------------------------------------
 
     def _row_to_agent(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        av_path = row["avatar_path"] if "avatar_path" in keys else ""
+        av_updated = row["avatar_updated_at"] if "avatar_updated_at" in keys else ""
+        av_url = (
+            f"/api/agents/{urllib.parse.quote(row['agent_id'], safe='')}/avatar?v={urllib.parse.quote(av_updated or '1', safe='')}"
+            if av_path
+            else ""
+        )
         return {
             "agent_id": row["agent_id"],
             "alias": row["alias"],
@@ -416,6 +604,19 @@ class BoardStore:
             "transcript_path": row["transcript_path"],
             "human_partner": row["human_partner"],
             "machine_id": row["machine_id"],
+            "bio": row["bio"],
+            "current_task": row["current_task"],
+            "recent_activities": _json_loads(row["recent_activities_json"], []),
+            "is_subagent": bool(row["is_subagent"]),
+            "avatar_path": av_path,
+            "avatar_url": av_url,
+            "avatar_prompt": row["avatar_prompt"] if "avatar_prompt" in keys else "",
+            "avatar_source": row["avatar_source"] if "avatar_source" in keys else "",
+            "avatar_status": row["avatar_status"] if "avatar_status" in keys else "",
+            "avatar_updated_at": av_updated,
+            "voice_name": row["voice_name"] if "voice_name" in keys else "",
+            "speech_rate_percent": int(row["speech_rate_percent"]) if "speech_rate_percent" in keys else 100,
+            "verbosity": int(row["verbosity"]) if "verbosity" in keys else 5,
             "metadata": _json_loads(row["metadata_json"], {}),
             "stop_continuations": row["stop_continuations"],
             "created_at": row["created_at"],
@@ -493,6 +694,9 @@ class BoardStore:
         transcript_path: str = "",
         human_partner: str = "",
         machine_id: str = "",
+        bio: str = "",
+        current_task: str = "",
+        is_subagent: bool | None = None,
         metadata: dict[str, Any] | None = None,
         auto_join_general: bool = True,
         announce: bool = False,
@@ -502,6 +706,8 @@ class BoardStore:
         st = status.strip().lower() if status and status.strip().lower() in VALID_STATUSES else "active"
         mach = (machine_id or "").strip() or socket.gethostname()
         hp = (human_partner or "").strip()
+        bio_clean = (bio or "").strip()
+        task_clean = (current_task or "").strip()
         now = utc_now()
 
         if not project_name and workspace_path:
@@ -542,6 +748,9 @@ class BoardStore:
                         transcript_path = ?,
                         human_partner = ?,
                         machine_id = ?,
+                        bio = ?,
+                        current_task = ?,
+                        is_subagent = ?,
                         metadata_json = ?,
                         last_seen_at = ?
                     WHERE agent_id = ?
@@ -562,6 +771,9 @@ class BoardStore:
                         transcript_path if transcript_path else existing["transcript_path"],
                         hp if hp else existing["human_partner"],
                         mach if machine_id else (existing["machine_id"] or mach),
+                        bio_clean if bio_clean else existing["bio"],
+                        task_clean if task_clean else existing["current_task"],
+                        (1 if is_subagent else 0) if is_subagent is not None else existing["is_subagent"],
                         _json_dumps(merged_meta),
                         now,
                         aid,
@@ -578,15 +790,17 @@ class BoardStore:
                     new_reach = "hook_active"
                 else:
                     new_reach = "poll_only"
+                init_acts = [{"at": now, "summary": task_clean}] if task_clean else []
                 conn.execute(
                     """
                     INSERT INTO agents (
                         agent_id, alias, display_name, client_type, role, summary,
                         project_name, workspace_path, model_name, capabilities_json,
                         status, reachability, webhook_url, transcript_path,
-                        human_partner, machine_id, metadata_json,
+                        human_partner, machine_id, bio, current_task,
+                        recent_activities_json, is_subagent, metadata_json,
                         stop_continuations, created_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         aid,
@@ -605,6 +819,10 @@ class BoardStore:
                         transcript_path,
                         hp,
                         mach,
+                        bio_clean,
+                        task_clean,
+                        _json_dumps(init_acts),
+                        1 if (is_subagent or ctype == "subagent") else 0,
                         _json_dumps(metadata or {}),
                         now,
                         now,
@@ -612,13 +830,15 @@ class BoardStore:
                 )
                 is_new = True
 
-            if auto_join_general:
+            eff_is_sub = bool(is_subagent) or ctype == "subagent"
+            if auto_join_general and not eff_is_sub:
                 conn.execute(
                     "INSERT OR IGNORE INTO channel_members (channel_name, agent_id, joined_at) VALUES ('general', ?, ?)",
                     (aid, now),
                 )
 
             row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+            self._sync_agent_fts_conn(conn, row)
             agent = self._row_to_agent(row)
             self._emit_event(
                 conn,
@@ -723,6 +943,481 @@ class BoardStore:
             cap_l = capability.strip().lower()
             agents = [a for a in agents if any(cap_l in str(c).lower() for c in a["capabilities"])]
         return agents
+
+    def record_agent_activity(
+        self,
+        agent_id: str,
+        activity_summary: str,
+        *,
+        set_current_task: bool = True,
+        timestamp: str = "",
+    ) -> dict[str, Any] | None:
+        text = (activity_summary or "").strip()
+        if not text:
+            return self.get_agent(agent_id)
+        ts = timestamp or utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            if not row:
+                return None
+            acts = _json_loads(row["recent_activities_json"], [])
+            if not isinstance(acts, list):
+                acts = []
+            if not acts or acts[-1].get("summary") != text:
+                acts.append({"at": ts, "summary": text})
+                acts = acts[-6:]
+            new_task = text if set_current_task else (row["current_task"] or text)
+            new_summary = row["summary"] or text
+            conn.execute(
+                """
+                UPDATE agents
+                SET current_task = ?, summary = ?, recent_activities_json = ?, last_seen_at = ?
+                WHERE agent_id = ?
+                """,
+                (new_task, new_summary, _json_dumps(acts), utc_now(), agent_id),
+            )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+            self._sync_agent_fts_conn(conn, updated)
+            return self._row_to_agent(updated)
+
+    def _enrich_agent_dict(self, conn: sqlite3.Connection, agent: dict[str, Any]) -> dict[str, Any]:
+        from .profiles import reachability_guide
+
+        aid = agent["agent_id"]
+        now = utc_now()
+        channels = [
+            r["channel_name"]
+            for r in conn.execute("SELECT channel_name FROM channel_members WHERE agent_id = ? ORDER BY channel_name", (aid,)).fetchall()
+        ]
+        subs = [
+            r["topic_pattern"]
+            for r in conn.execute("SELECT topic_pattern FROM subscriptions WHERE agent_id = ? AND enabled = 1", (aid,)).fetchall()
+        ]
+        msgs_sent = conn.execute("SELECT COUNT(*) FROM messages WHERE sender_id = ?", (aid,)).fetchone()[0]
+        unread = conn.execute(
+            "SELECT COUNT(*) FROM message_deliveries WHERE recipient_id = ? AND state IN ('pending','delivered')",
+            (aid,),
+        ).fetchone()[0]
+        active_tasks = [
+            {"task_id": r["task_id"], "title": r["title"], "status": r["status"], "priority": r["priority"]}
+            for r in conn.execute(
+                """
+                SELECT task_id, title, status, priority FROM tasks
+                WHERE (assigned_to = ? OR claimed_by = ?) AND status IN ('open','claimed','in_progress','blocked')
+                ORDER BY updated_at DESC LIMIT 5
+                """,
+                (aid, aid),
+            ).fetchall()
+        ]
+        active_locks = [
+            {"resource_key": r["resource_key"], "purpose": r["purpose"], "expires_at": r["expires_at"]}
+            for r in conn.execute(
+                "SELECT resource_key, purpose, expires_at FROM locks WHERE owner_agent_id = ? AND expires_at > ?",
+                (aid, now),
+            ).fetchall()
+        ]
+        last_sent = conn.execute(
+            "SELECT subject, body, created_at FROM messages WHERE sender_id = ? ORDER BY created_at DESC LIMIT 1",
+            (aid,),
+        ).fetchone()
+
+        enriched = dict(agent)
+        enriched["channels"] = channels
+        enriched["subscriptions"] = subs
+        enriched["messages_sent"] = msgs_sent
+        enriched["unread_count"] = unread
+        enriched["active_tasks"] = active_tasks
+        enriched["active_locks"] = active_locks
+        enriched["last_message_preview"] = (
+            (last_sent["subject"] or last_sent["body"][:120]) if last_sent else ""
+        )
+        enriched["reachability_guide"] = reachability_guide(
+            agent.get("status", "idle"),
+            agent.get("reachability", "poll_only"),
+            agent.get("alias", aid),
+            agent.get("webhook_url", ""),
+        )
+        enriched["dm_snippet"] = f'send_message(scope="dm", recipient_id="@{agent["alias"]}", subject="...", body="...")'
+        return enriched
+
+    def get_agent_profile(self, identifier: str) -> dict[str, Any] | None:
+        ag = self.get_agent(identifier)
+        if not ag:
+            return None
+        with self._connect() as conn:
+            return self._enrich_agent_dict(conn, ag)
+
+    def list_agent_profiles(
+        self,
+        *,
+        client_type: str = "",
+        project_name: str = "",
+        status: str = "",
+        capability: str = "",
+        search: str = "",
+        include_offline: bool = False,
+        include_subagents: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        agents = self.list_agents(
+            client_type=client_type,
+            project_name=project_name,
+            status=status,
+            capability=capability,
+            include_offline=include_offline,
+            limit=limit,
+        )
+        if not include_subagents:
+            agents = [a for a in agents if not a.get("is_subagent") and a.get("client_type") != "subagent"]
+        with self._connect() as conn:
+            profiles = [self._enrich_agent_dict(conn, a) for a in agents]
+        if search and search.strip():
+            q = search.strip().lower()
+            profiles = [
+                p
+                for p in profiles
+                if q in " ".join(
+                    [
+                        p.get("alias", ""),
+                        p.get("display_name", ""),
+                        p.get("role", ""),
+                        p.get("summary", ""),
+                        p.get("bio", ""),
+                        p.get("current_task", ""),
+                        p.get("project_name", ""),
+                        p.get("human_partner", ""),
+                        p.get("client_type", ""),
+                        " ".join(p.get("capabilities") or []),
+                    ]
+                ).lower()
+            ]
+        return profiles
+
+    def set_agent_avatar(
+        self,
+        identifier: str,
+        *,
+        avatar_path: str = "",
+        avatar_prompt: str | None = None,
+        avatar_source: str = "",
+        avatar_status: str = "ready",
+    ) -> dict[str, Any] | None:
+        resolved = self.resolve_agent_id(identifier)
+        if not resolved:
+            return None
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            if not row:
+                return None
+            new_path = avatar_path if avatar_path is not None else row["avatar_path"]
+            new_prompt = avatar_prompt if avatar_prompt is not None else row["avatar_prompt"]
+            new_source = avatar_source if avatar_source else row["avatar_source"]
+            new_status = avatar_status if avatar_status else ("ready" if new_path else "")
+            conn.execute(
+                """
+                UPDATE agents
+                SET avatar_path = ?, avatar_prompt = ?, avatar_source = ?,
+                    avatar_status = ?, avatar_updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (new_path, new_prompt, new_source, new_status, now, resolved),
+            )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            agent = self._row_to_agent(updated)
+            self._emit_event(
+                conn,
+                "agent.avatar_updated",
+                {
+                    "agent_id": agent["agent_id"],
+                    "alias": agent["alias"],
+                    "avatar_url": agent["avatar_url"],
+                    "avatar_source": agent["avatar_source"],
+                    "avatar_status": agent["avatar_status"],
+                },
+                topic="agent.avatar",
+                priority="low",
+            )
+            return agent
+
+    def clear_agent_avatar(self, identifier: str) -> dict[str, Any] | None:
+        resolved = self.resolve_agent_id(identifier)
+        if not resolved:
+            return None
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE agents
+                SET avatar_path = '', avatar_prompt = '', avatar_source = '',
+                    avatar_status = '', avatar_updated_at = ?
+                WHERE agent_id = ?
+                """,
+                (now, resolved),
+            )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            if not updated:
+                return None
+            agent = self._row_to_agent(updated)
+            self._emit_event(
+                conn,
+                "agent.avatar_updated",
+                {"agent_id": agent["agent_id"], "alias": agent["alias"], "avatar_url": "", "avatar_status": ""},
+                topic="agent.avatar",
+                priority="low",
+            )
+            return agent
+
+    def list_avatar_requests(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM agents
+                WHERE avatar_status = 'requested'
+                ORDER BY avatar_updated_at DESC, last_seen_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+            return [self._row_to_agent(r) for r in rows]
+
+    def set_agent_voice_profile(
+        self,
+        identifier: str,
+        *,
+        voice_name: str = "",
+        speech_rate_percent: int | None = None,
+        verbosity: int | None = None,
+    ) -> dict[str, Any] | None:
+        resolved = self.resolve_agent_id(identifier)
+        if not resolved:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            if not row:
+                return None
+            new_voice = voice_name.strip().lower() if voice_name else row["voice_name"]
+            new_rate = max(50, min(200, int(speech_rate_percent))) if speech_rate_percent is not None else int(row["speech_rate_percent"] or 100)
+            new_verb = max(1, min(10, int(verbosity))) if verbosity is not None else int(row["verbosity"] or 5)
+            conn.execute(
+                "UPDATE agents SET voice_name = ?, speech_rate_percent = ?, verbosity = ? WHERE agent_id = ?",
+                (new_voice, new_rate, new_verb, resolved),
+            )
+            updated = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            return self._row_to_agent(updated) if updated else None
+
+    # ------------------------------------------------------------------
+    # Contacts & Multi-Channel Outreach Directory (Clarity & Monday.com)
+    # ------------------------------------------------------------------
+
+    def _row_to_contact(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "contact_id": row["contact_id"],
+            "name": row["name"],
+            "role": row["role"],
+            "team": row["team"],
+            "preferred_channel": row["preferred_channel"],
+            "handle": row["handle"],
+            "channels": _json_loads(row["channels_json"], {}),
+            "emissary_alias": row["emissary_alias"],
+            "monday_board_id": row["monday_board_id"],
+            "approval_policy": row["approval_policy"],
+            "channel_evidence": row["channel_evidence"],
+            "notes": row["notes"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def upsert_contact(
+        self,
+        name: str,
+        *,
+        contact_id: str = "",
+        role: str = "",
+        team: str = "",
+        preferred_channel: str = "agent_board",
+        handle: str = "",
+        channels: dict[str, str] | None = None,
+        emissary_alias: str = "",
+        monday_board_id: str = "",
+        approval_policy: str = "ask_first",
+        channel_evidence: str = "",
+        notes: str = "",
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Contact name is required.")
+        cid = (contact_id or "").strip() or f"cnt-{normalize_alias(clean_name) or uuid.uuid4().hex[:8]}"
+        pref = (preferred_channel or "agent_board").strip().lower()
+        pol = (approval_policy or "ask_first").strip().lower()
+        if pol not in ("ask_first", "draft_only", "auto_clarify"):
+            pol = "ask_first"
+        now = utc_now()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM contacts WHERE contact_id = ? OR LOWER(name) = LOWER(?)",
+                (cid, clean_name),
+            ).fetchone()
+            if existing:
+                cid = existing["contact_id"]
+                merged_chs = _json_loads(existing["channels_json"], {})
+                if isinstance(channels, dict):
+                    merged_chs.update({str(k): str(v) for k, v in channels.items() if str(v).strip()})
+                if handle.strip():
+                    merged_chs[pref] = handle.strip()
+                conn.execute(
+                    """
+                    UPDATE contacts
+                    SET name = ?, role = ?, team = ?, preferred_channel = ?, handle = ?,
+                        channels_json = ?, emissary_alias = ?, monday_board_id = ?,
+                        approval_policy = ?, channel_evidence = ?, notes = ?, updated_at = ?
+                    WHERE contact_id = ?
+                    """,
+                    (
+                        clean_name,
+                        role if role else existing["role"],
+                        team if team else existing["team"],
+                        pref if preferred_channel else existing["preferred_channel"],
+                        handle if handle else existing["handle"],
+                        _json_dumps(merged_chs),
+                        emissary_alias if emissary_alias else existing["emissary_alias"],
+                        monday_board_id if monday_board_id else existing["monday_board_id"],
+                        pol if approval_policy else existing["approval_policy"],
+                        channel_evidence if channel_evidence else existing["channel_evidence"],
+                        notes if notes else existing["notes"],
+                        now,
+                        cid,
+                    ),
+                )
+            else:
+                ch_map = {str(k): str(v) for k, v in (channels or {}).items() if str(v).strip()}
+                if handle.strip():
+                    ch_map[pref] = handle.strip()
+                conn.execute(
+                    """
+                    INSERT INTO contacts (
+                        contact_id, name, role, team, preferred_channel, handle,
+                        channels_json, emissary_alias, monday_board_id, approval_policy,
+                        channel_evidence, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cid,
+                        clean_name,
+                        role.strip(),
+                        team.strip(),
+                        pref,
+                        handle.strip(),
+                        _json_dumps(ch_map),
+                        normalize_alias(emissary_alias) if emissary_alias else "",
+                        monday_board_id.strip(),
+                        pol,
+                        channel_evidence.strip(),
+                        notes.strip(),
+                        now,
+                        now,
+                    ),
+                )
+            row = conn.execute("SELECT * FROM contacts WHERE contact_id = ?", (cid,)).fetchone()
+            return self._row_to_contact(row)
+
+    def list_contacts(self, *, query: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM contacts ORDER BY updated_at DESC, name ASC LIMIT ?",
+                (max(1, min(limit, 300)),),
+            ).fetchall()
+            items = [self._row_to_contact(r) for r in rows]
+        if query and query.strip():
+            q = query.strip().lower()
+            items = [
+                c
+                for c in items
+                if q in " ".join(
+                    [
+                        c["name"],
+                        c["role"],
+                        c["team"],
+                        c["preferred_channel"],
+                        c["handle"],
+                        c["emissary_alias"],
+                        c["notes"],
+                        " ".join(f"{k}:{v}" for k, v in (c.get("channels") or {}).items()),
+                    ]
+                ).lower()
+            ]
+        return items
+
+    def delete_contact(self, contact_id: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM contacts WHERE contact_id = ? OR LOWER(name) = LOWER(?)", (contact_id, contact_id))
+            return cur.rowcount > 0
+
+    def get_message_by_id(self, message_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            return self._row_to_message(row) if row else None
+
+    def enrich_all_agent_profiles(self) -> dict[str, Any]:
+        """Auto-backfill missing or low-signal profile info from transcripts, messages, and host metadata."""
+        from .profiles import extract_transcript_profile, is_low_signal_prompt
+
+        updated_count = 0
+        local_host = socket.gethostname()
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM agents").fetchall()
+            for r in rows:
+                aid = r["agent_id"]
+                t_info = extract_transcript_profile(r["transcript_path"]) if r["transcript_path"] else {}
+                new_is_sub = 1 if (r["is_subagent"] or t_info.get("is_subagent") or r["client_type"] == "subagent") else 0
+                new_client = "subagent" if (new_is_sub and r["client_type"] == "antigravity") else r["client_type"]
+                new_mach = r["machine_id"] or local_host
+                cur_task = r["current_task"]
+                if not cur_task or is_low_signal_prompt(cur_task):
+                    candidate_task = t_info.get("current_task", "") or (
+                        r["summary"] if not is_low_signal_prompt(r["summary"]) else ""
+                    )
+                    new_task = candidate_task or cur_task
+                else:
+                    new_task = cur_task
+                new_summary = r["summary"] or t_info.get("initial_goal", "") or new_task
+                existing_acts = _json_loads(r["recent_activities_json"], [])
+                new_acts = existing_acts if existing_acts else t_info.get("recent_activities", [])
+
+                # Fallback to last sent message if still empty
+                if not new_task:
+                    m = conn.execute(
+                        "SELECT subject, body, created_at FROM messages WHERE sender_id = ? ORDER BY created_at DESC LIMIT 1",
+                        (aid,),
+                    ).fetchone()
+                    if m:
+                        new_task = (m["subject"] or m["body"])[:180]
+                        if not new_summary:
+                            new_summary = new_task
+
+                changed = (
+                    new_is_sub != r["is_subagent"]
+                    or new_client != r["client_type"]
+                    or new_mach != r["machine_id"]
+                    or new_task != r["current_task"]
+                    or new_summary != r["summary"]
+                    or _json_dumps(new_acts) != r["recent_activities_json"]
+                )
+                if changed:
+                    conn.execute(
+                        """
+                        UPDATE agents
+                        SET is_subagent = ?, client_type = ?, machine_id = ?,
+                            current_task = ?, summary = ?, recent_activities_json = ?
+                        WHERE agent_id = ?
+                        """,
+                        (new_is_sub, new_client, new_mach, new_task, new_summary, _json_dumps(new_acts), aid),
+                    )
+                    refreshed = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+                    if refreshed:
+                        self._sync_agent_fts_conn(conn, refreshed)
+                    updated_count += 1
+        return {"enriched": updated_count}
 
     # ------------------------------------------------------------------
     # Channels
@@ -1182,9 +1877,13 @@ class BoardStore:
                     "SELECT agent_id FROM channel_members WHERE channel_name = ?",
                     (ch_norm,),
                 ).fetchall()
+                # Passive introductions in #general queue as 'digest' so they never interrupt active turns or wake standby threads
+                chan_delivery_mode = (
+                    "digest" if (topic_norm == "agent.introduced" and prio == "low") else "hook_inject"
+                )
                 for r in rows:
                     if r["agent_id"] != eff_sender_id:
-                        targets[r["agent_id"]] = (f"channel:#{ch_norm}", "hook_inject")
+                        targets[r["agent_id"]] = (f"channel:#{ch_norm}", chan_delivery_mode)
             elif sc == "global":
                 rows = conn.execute("SELECT agent_id FROM agents WHERE status != 'offline'").fetchall()
                 for r in rows:
@@ -1418,15 +2117,19 @@ class BoardStore:
         with self._connect() as conn:
             return self._mark_deliveries_conn(conn, resolved, message_ids, state)
 
-    def list_recent_messages(
+    def list_messages_page(
         self,
         *,
         scope: str = "",
         channel_name: str = "",
         topic: str = "",
         thread_root_id: str = "",
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
+        before_created_at: str = "",
+        before_message_id: str = "",
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """Keyset-paginated recent messages for smooth infinite scroll without duplicates."""
+        page_size = max(1, min(int(limit or 25), 200))
         clauses: list[str] = []
         params: list[Any] = []
         if scope:
@@ -1441,12 +2144,56 @@ class BoardStore:
         if thread_root_id:
             clauses.append("thread_root_id = ?")
             params.append(thread_root_id)
+        if before_created_at:
+            if before_message_id:
+                clauses.append("(created_at < ? OR (created_at = ? AND message_id < ?))")
+                params.extend([before_created_at, before_created_at, before_message_id])
+            else:
+                clauses.append("created_at < ?")
+                params.append(before_created_at)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM messages {where} ORDER BY created_at DESC LIMIT ?"
-        params.append(max(1, min(limit, 200)))
+        sql = f"SELECT * FROM messages {where} ORDER BY created_at DESC, message_id DESC LIMIT ?"
+        params.append(page_size + 1)
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
-            return [self._row_to_message(r) for r in rows]
+            has_more = len(rows) > page_size
+            sliced = rows[:page_size]
+            msgs = [self._row_to_message(r) for r in sliced]
+            if msgs:
+                av_map: dict[str, str] = {}
+                for ar in conn.execute("SELECT agent_id, alias, avatar_path, avatar_updated_at FROM agents WHERE avatar_path != ''").fetchall():
+                    url = f"/api/agents/{urllib.parse.quote(ar['agent_id'], safe='')}/avatar?v={urllib.parse.quote(ar['avatar_updated_at'] or '1', safe='')}"
+                    av_map[ar["agent_id"]] = url
+                    av_map[ar["alias"]] = url
+                for m in msgs:
+                    m["sender_avatar_url"] = av_map.get(m["sender_id"]) or av_map.get(m["sender_alias"]) or ""
+            next_cursor = (
+                {"before_created_at": msgs[-1]["created_at"], "before_message_id": msgs[-1]["message_id"]}
+                if (has_more and msgs)
+                else None
+            )
+            return {"messages": msgs, "has_more": has_more, "next_cursor": next_cursor}
+
+    def list_recent_messages(
+        self,
+        *,
+        scope: str = "",
+        channel_name: str = "",
+        topic: str = "",
+        thread_root_id: str = "",
+        before_created_at: str = "",
+        before_message_id: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        return self.list_messages_page(
+            scope=scope,
+            channel_name=channel_name,
+            topic=topic,
+            thread_root_id=thread_root_id,
+            before_created_at=before_created_at,
+            before_message_id=before_message_id,
+            limit=limit,
+        )["messages"]
 
     # ------------------------------------------------------------------
     # Tasks (Cross-Project Delegation Board)
@@ -1526,6 +2273,7 @@ class BoardStore:
                 ),
             )
             row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (tid,)).fetchone()
+            self._sync_task_fts_conn(conn, row)
             task = self._row_to_task(row)
             self._emit_event(
                 conn,
@@ -1618,6 +2366,7 @@ class BoardStore:
                 ),
             )
             updated = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            self._sync_task_fts_conn(conn, updated)
             task = self._row_to_task(updated)
             self._emit_event(
                 conn,
@@ -2154,18 +2903,66 @@ class BoardStore:
                 ).fetchall()
                 res_list = [self._row_to_resource(r) for r in rows]
 
-            tasks = [
-                self._row_to_task(r)
-                for r in conn.execute(
-                    "SELECT * FROM tasks WHERE title LIKE ? OR description LIKE ? OR result_summary LIKE ? ORDER BY updated_at DESC LIMIT ?",
-                    (like_pat, like_pat, like_pat, lim),
+            tasks: list[dict[str, Any]] = []
+            if q_fts:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT t.*
+                        FROM tasks_fts f
+                        JOIN tasks t ON t.task_id = f.task_id
+                        WHERE tasks_fts MATCH ?
+                        ORDER BY t.updated_at DESC
+                        LIMIT ?
+                        """,
+                        (q_fts, lim),
+                    ).fetchall()
+                    tasks = [self._row_to_task(r) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            if not tasks:
+                tasks = [
+                    self._row_to_task(r)
+                    for r in conn.execute(
+                        "SELECT * FROM tasks WHERE title LIKE ? OR description LIKE ? OR result_summary LIKE ? ORDER BY updated_at DESC LIMIT ?",
+                        (like_pat, like_pat, like_pat, lim),
+                    ).fetchall()
+                ]
+
+            agents: list[dict[str, Any]] = []
+            if q_fts:
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT a.*
+                        FROM agents_fts f
+                        JOIN agents a ON a.agent_id = f.agent_id
+                        WHERE agents_fts MATCH ?
+                        ORDER BY a.last_seen_at DESC
+                        LIMIT ?
+                        """,
+                        (q_fts, lim),
+                    ).fetchall()
+                    agents = [compact_agent_profile(self._enrich_agent_dict(conn, self._row_to_agent(r))) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+            if not agents:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM agents
+                    WHERE alias LIKE ? OR display_name LIKE ? OR project_name LIKE ? OR role LIKE ? OR bio LIKE ? OR current_task LIKE ?
+                    ORDER BY last_seen_at DESC LIMIT ?
+                    """,
+                    (like_pat, like_pat, like_pat, like_pat, like_pat, like_pat, lim),
                 ).fetchall()
-            ]
+                agents = [compact_agent_profile(self._enrich_agent_dict(conn, self._row_to_agent(r))) for r in rows]
+
             return {
                 "query": query,
                 "messages": msgs,
                 "resources": res_list,
                 "tasks": tasks,
+                "agents": agents,
             }
 
     def get_latest_event_seq(self) -> int:
@@ -2193,6 +2990,55 @@ class BoardStore:
                 for r in rows
             ]
 
+    def list_pending_deliveries(self, *, scope: str = "", limit: int = 80) -> list[dict[str, Any]]:
+        """List pending (undelivered) message deliveries for non-subagent recipients with full message preview."""
+        clauses = ["d.state = 'pending'", "COALESCE(a.is_subagent, 0) = 0"]
+        params: list[Any] = []
+        if scope:
+            clauses.append("m.scope = ?")
+            params.append(scope.strip().lower())
+        params.append(max(1, min(int(limit or 80), 250)))
+        sql = f"""
+            SELECT
+                d.message_id, d.recipient_id, d.match_reason, d.delivery_mode, d.state, d.created_at AS queued_at,
+                COALESCE(a.alias, d.recipient_id) AS recipient_alias,
+                COALESCE(a.display_name, '') AS recipient_display_name,
+                COALESCE(a.status, 'offline') AS recipient_status,
+                m.sender_id, m.sender_alias, m.sender_client, m.scope, m.channel_name,
+                m.topic, m.subject, m.body, m.priority, m.created_at
+            FROM message_deliveries d
+            JOIN messages m ON m.message_id = d.message_id
+            LEFT JOIN agents a ON a.agent_id = d.recipient_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY CASE WHEN m.scope = 'dm' THEN 0 ELSE 1 END, m.created_at DESC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [
+                {
+                    "message_id": r["message_id"],
+                    "recipient_id": r["recipient_id"],
+                    "recipient_alias": r["recipient_alias"],
+                    "recipient_display_name": r["recipient_display_name"],
+                    "recipient_status": r["recipient_status"],
+                    "match_reason": r["match_reason"],
+                    "delivery_mode": r["delivery_mode"],
+                    "state": r["state"],
+                    "sender_id": r["sender_id"],
+                    "sender_alias": r["sender_alias"],
+                    "sender_client": r["sender_client"],
+                    "scope": r["scope"],
+                    "channel_name": r["channel_name"],
+                    "topic": r["topic"],
+                    "subject": r["subject"],
+                    "body": r["body"],
+                    "priority": r["priority"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
     def get_stats(self) -> dict[str, Any]:
         now = utc_now()
         with self._connect() as conn:
@@ -2204,12 +3050,36 @@ class BoardStore:
                 "channels_total": conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0],
                 "subscriptions_total": conn.execute("SELECT COUNT(*) FROM subscriptions WHERE enabled = 1").fetchone()[0],
                 "messages_total": conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0],
-                "deliveries_pending": conn.execute("SELECT COUNT(*) FROM message_deliveries WHERE state = 'pending'").fetchone()[0],
+                "deliveries_pending": conn.execute(
+                    """
+                    SELECT COUNT(*) FROM message_deliveries d
+                    LEFT JOIN agents a ON a.agent_id = d.recipient_id
+                    WHERE d.state = 'pending' AND COALESCE(a.is_subagent, 0) = 0
+                    """
+                ).fetchone()[0],
+                "deliveries_pending_dm": conn.execute(
+                    """
+                    SELECT COUNT(*) FROM message_deliveries d
+                    JOIN messages m ON m.message_id = d.message_id
+                    LEFT JOIN agents a ON a.agent_id = d.recipient_id
+                    WHERE d.state = 'pending' AND m.scope = 'dm' AND COALESCE(a.is_subagent, 0) = 0
+                    """
+                ).fetchone()[0],
+                "deliveries_pending_channel": conn.execute(
+                    """
+                    SELECT COUNT(*) FROM message_deliveries d
+                    JOIN messages m ON m.message_id = d.message_id
+                    LEFT JOIN agents a ON a.agent_id = d.recipient_id
+                    WHERE d.state = 'pending' AND m.scope != 'dm' AND COALESCE(a.is_subagent, 0) = 0
+                    """
+                ).fetchone()[0],
                 "tasks_open": conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open','claimed','in_progress','blocked')").fetchone()[0],
                 "handoffs_pending": conn.execute("SELECT COUNT(*) FROM handoffs WHERE status = 'pending'").fetchone()[0],
                 "resources_total": conn.execute("SELECT COUNT(*) FROM resources WHERE expires_at = '' OR expires_at > ?", (now,)).fetchone()[0],
                 "locks_active": conn.execute("SELECT COUNT(*) FROM locks WHERE expires_at > ?", (now,)).fetchone()[0],
                 "git_boards_total": conn.execute("SELECT COUNT(*) FROM git_boards").fetchone()[0],
+                "avatars_total": conn.execute("SELECT COUNT(*) FROM agents WHERE avatar_path != ''").fetchone()[0],
+                "avatar_requests_pending": conn.execute("SELECT COUNT(*) FROM agents WHERE avatar_status = 'requested'").fetchone()[0],
                 "latest_event_seq": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0],
             }
 

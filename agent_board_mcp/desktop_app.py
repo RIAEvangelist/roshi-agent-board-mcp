@@ -32,14 +32,14 @@ from typing import Any, Callable
 
 APP_INSTALL_FILENAME = "app_install.json"
 
-SERVICE_WORKER_JS = """/* Roshi Local Desktop App Service Worker (lightweight PWA installability, never caches API/SSE). */
-const CACHE_NAME = 'roshi-local-app-v1';
-const SHELL_ASSETS = ['/manifest.webmanifest', '/assets/logo.png'];
+SERVICE_WORKER_JS = """/* Roshi Local Desktop App Service Worker (zero-dependency offline-capable PWA shell; never caches SSE/POST). */
+const CACHE_NAME = 'roshi-local-app-v2';
+const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/assets/logo.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS).catch(() => {}))
+      .then((cache) => Promise.all(SHELL_ASSETS.map((u) => cache.add(u).catch(() => {}))))
       .then(() => self.skipWaiting())
   );
 });
@@ -58,7 +58,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok && url.origin === self.location.origin) {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request).then((hit) => hit || caches.match('/')))
   );
 });
 """

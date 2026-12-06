@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import ConfigStore
+from .profiles import extract_transcript_profile, is_low_signal_prompt, sanitize_activity_text
 from .store import BoardStore
 
 ALL_HOOK_EVENTS = ["SessionStart", "PreInvocation", "Stop"]
@@ -71,6 +72,7 @@ def handle_hook_payload(
     project_name, workspace_path = _derive_project(payload)
     model_name = str(payload.get("modelName") or payload.get("model") or "")
     transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+    last_user_input = sanitize_activity_text(str(payload.get("lastUserInput") or payload.get("prompt") or ""), max_len=220)
     client_type = "claude_code" if is_claude else "antigravity"
 
     def _inject(text: str) -> dict[str, Any]:
@@ -82,18 +84,30 @@ def handle_hook_payload(
     if event == "SessionStart":
         if not cfg.hook_auto_register:
             return {}
+        t_prof = extract_transcript_profile(transcript_path) if transcript_path else {}
+        is_sub = bool(t_prof.get("is_subagent"))
+        eff_client = "subagent" if (is_sub and client_type == "antigravity") else client_type
+        substantive_input = "" if is_low_signal_prompt(last_user_input) else last_user_input
+        init_task = substantive_input or str(t_prof.get("current_task") or "") or last_user_input
         agent = db.register_agent(
             conv_id,
-            client_type=client_type,
+            client_type=eff_client,
             project_name=project_name,
             workspace_path=workspace_path,
             model_name=model_name,
             transcript_path=transcript_path,
+            summary=str(t_prof.get("initial_goal") or init_task),
+            current_task=init_task,
+            is_subagent=is_sub,
             status="active",
             reachability="hook_active",
             auto_join_general=True,
         )
-        peers = [a for a in db.list_agents(limit=25) if a["agent_id"] != conv_id]
+        peers = [
+            a
+            for a in db.list_agent_profiles(include_offline=False, include_subagents=False, limit=12)
+            if a["agent_id"] != conv_id
+        ]
         pending = db.get_inbox(
             conv_id,
             unread_only=True,
@@ -104,8 +118,22 @@ def handle_hook_payload(
         )
         summary_parts = [
             f"[AGENT BOARD] Registered this thread as @{agent['alias']} (agent_id={conv_id}, client={client_type}, project={project_name or 'none'}). "
-            f"Active peers across local AIs: {len(peers)}."
+            f"Active top-level peers across local AIs: {len(peers)}."
         ]
+        if peers:
+            roster_lines = ["Active/recent peers you can DM or coordinate with via roshi-agent-board-mcp:"]
+            for p in peers[:6]:
+                label = p.get("display_name") or p["alias"]
+                if label == p["alias"]:
+                    name_part = f"@{p['alias']}"
+                else:
+                    name_part = f"@{p['alias']} ({label})"
+                focus = (p.get("current_task") or p.get("role") or p.get("summary") or "").strip()
+                if len(focus) > 80:
+                    focus = focus[:77].rstrip() + "..."
+                focus_part = f": {focus}" if focus else ""
+                roster_lines.append(f"- {name_part} [{p['client_type']}/{p['status']}]{focus_part}")
+            summary_parts.append("\n".join(roster_lines))
         if pending:
             summary_parts.append(
                 _format_messages_block(pending, f"[AGENT BOARD — {len(pending)} WAITING MESSAGE(S)]")
@@ -118,13 +146,21 @@ def handle_hook_payload(
             return {}
         existing = db.get_agent(conv_id)
         if not existing and cfg.hook_auto_register:
+            t_prof = extract_transcript_profile(transcript_path) if transcript_path else {}
+            is_sub = bool(t_prof.get("is_subagent"))
+            eff_client = "subagent" if (is_sub and client_type == "antigravity") else client_type
+            substantive_input = "" if is_low_signal_prompt(last_user_input) else last_user_input
+            init_task = substantive_input or str(t_prof.get("current_task") or "") or last_user_input
             db.register_agent(
                 conv_id,
-                client_type=client_type,
+                client_type=eff_client,
                 project_name=project_name,
                 workspace_path=workspace_path,
                 model_name=model_name,
                 transcript_path=transcript_path,
+                summary=str(t_prof.get("initial_goal") or init_task),
+                current_task=init_task,
+                is_subagent=is_sub,
                 status="active",
                 reachability="hook_active",
             )
@@ -136,6 +172,8 @@ def handle_hook_payload(
                 reachability="hook_active" if existing["reachability"] == "cold" else existing["reachability"],
                 reset_stop_continuations=(inv_num <= 1 or event == "UserPromptSubmit"),
             )
+            if last_user_input and not is_low_signal_prompt(last_user_input):
+                db.record_agent_activity(conv_id, last_user_input, set_current_task=True)
 
         pending = db.get_inbox(
             conv_id,

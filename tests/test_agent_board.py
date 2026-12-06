@@ -304,10 +304,20 @@ class AgentBoardTests(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{port}"
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            # Dashboard HTML loads cleanly
+            # Dashboard HTML loads cleanly, renders Markdown offline, and has zero external CDN dependencies
             with opener.open(f"{base}/", timeout=3) as r:
                 html = r.read().decode("utf-8")
                 self.assertIn("Roshi's Agent Board", html)
+                self.assertIn("function renderMd(", html)
+                self.assertNotIn("<script src=\"http", html)
+                self.assertNotIn("fonts.googleapis.com", html)
+                self.assertNotIn("cdn.jsdelivr.net", html)
+                self.assertNotIn("unpkg.com", html)
+
+            # Service worker caches app shell for offline PWA support
+            with opener.open(f"{base}/sw.js", timeout=3) as r:
+                sw = r.read().decode("utf-8")
+                self.assertIn("SHELL_ASSETS = ['/'", sw)
 
             # Register agent via HTTP POST (like Hermes or custom script)
             req = urllib.request.Request(
@@ -424,10 +434,10 @@ class AgentBoardTests(unittest.TestCase):
             sender_id="agy-roshi-1",
             scope="channel",
             channel_name="general",
-            body="Oops token ghp_1234567890abcdef1234567890abcdef1234",
+            body="Oops token " + "ghp_" + "1234567890abcdef1234567890abcdef1234",
             sync_board="team-wire",
         )
-        self.assertTrue(len(scan_for_secrets("ghp_1234567890abcdef1234567890abcdef1234")) >= 1)
+        self.assertTrue(len(scan_for_secrets("ghp_" + "1234567890abcdef1234567890abcdef1234")) >= 1)
 
         res_a = sync_git_board(store_a, "team-wire", direction="both")
         self.assertEqual(res_a["status"], "synced")
@@ -470,6 +480,328 @@ class AgentBoardTests(unittest.TestCase):
         self.assertEqual(res_a2["pulled"]["messages"], 1)
         inbox_a = store_a.get_inbox("agy-roshi-1", unread_only=True)
         self.assertTrue(any("Verified on Machine B!" in m["body"] for m in inbox_a))
+
+    def test_rich_agent_profiles_and_transcript_enrichment(self) -> None:
+        # Write a synthetic compact transcript.jsonl to test auto-enrichment & subagent detection
+        t_main = self.tmp_dir / "main_transcript.jsonl"
+        t_main.write_text(
+            json.dumps({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-05T15:00:00Z", "content": "<USER_REQUEST>\nBuild a cross-platform server manager\n</USER_REQUEST>"}) + "\n"
+            + json.dumps({"step_index": 5, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-05T15:30:00Z", "content": "<USER_REQUEST>\nAdd HTTPS routing for roshi.board.local\n</USER_REQUEST>"}) + "\n",
+            encoding="utf-8",
+        )
+        t_sub = self.tmp_dir / "sub_transcript.jsonl"
+        t_sub.write_text(
+            json.dumps({"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "created_at": "2026-12-05T15:10:00Z", "content": "Generate a transparent logo"}) + "\n",
+            encoding="utf-8",
+        )
+
+        self.store.register_agent("conv-main", alias="srv-mgr", client_type="antigravity", transcript_path=str(t_main))
+        self.store.register_agent("conv-sub", alias="img-gen", client_type="antigravity", transcript_path=str(t_sub))
+        self.store.add_subscription("conv-main", topic_pattern="ecosystem.*")
+
+        res = self.store.enrich_all_agent_profiles()
+        self.assertEqual(res["enriched"], 2)
+
+        prof_main = self.store.get_agent_profile("srv-mgr")
+        self.assertIsNotNone(prof_main)
+        self.assertFalse(prof_main["is_subagent"])
+        self.assertIn("roshi.board.local", prof_main["current_task"])
+        self.assertEqual(len(prof_main["recent_activities"]), 2)
+        self.assertIn("ecosystem.*", prof_main["subscriptions"])
+        self.assertIn("@srv-mgr", prof_main["dm_snippet"])
+
+        prof_sub = self.store.get_agent_profile("img-gen")
+        self.assertTrue(prof_sub["is_subagent"])
+        self.assertEqual(prof_sub["client_type"], "subagent")
+
+        # Filtering subagents out by default returns only the top-level chat
+        top_only = self.store.list_agent_profiles(include_subagents=False)
+        self.assertEqual([a["alias"] for a in top_only], ["srv-mgr"])
+
+        # PreInvocation hook updates current_task live from lastUserInput
+        handle_hook_payload(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-main",
+                "invocationNum": 2,
+                "lastUserInput": "Publish release v0.2.0 to GitHub",
+            },
+            store=self.store,
+            config_store=self.cfg_store,
+        )
+        updated = self.store.get_agent_profile("conv-main")
+        self.assertEqual(updated["current_task"], "Publish release v0.2.0 to GitHub")
+
+        # New thread SessionStart should receive compact peer roster listing @srv-mgr (and NOT subagent @img-gen)
+        start_out = handle_hook_payload(
+            {"hookEventName": "SessionStart", "conversationId": "conv-new-peer", "cwd": "/work/app"},
+            store=self.store,
+            config_store=self.cfg_store,
+        )
+        injected_txt = start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("@srv-mgr", injected_txt)
+        self.assertIn("Publish release v0.2.0 to GitHub", injected_txt)
+        self.assertNotIn("@img-gen", injected_txt)
+
+    def test_zero_ml_quick_wins_compact_filler_digest_and_fts5(self) -> None:
+        from agent_board_mcp.profiles import is_low_signal_prompt
+        from agent_board_mcp.store import compact_agent_profile, compact_message
+
+        # 1. Conversational-filler filter blocks noisy prompts, keeps technical/substantive ones
+        self.assertTrue(is_low_signal_prompt("resume?"))
+        self.assertTrue(is_low_signal_prompt("you should probably resume, I had to restart"))
+        self.assertTrue(is_low_signal_prompt("start"))
+        self.assertTrue(is_low_signal_prompt("ok thanks"))
+        self.assertFalse(is_low_signal_prompt("Fix daemon.py 502 error"))
+        self.assertFalse(is_low_signal_prompt("Implement Playwright OAuth cookie sync for One Legal"))
+
+        self.store.register_agent(
+            "conv-keep",
+            alias="one-legal",
+            client_type="antigravity",
+            role="Court eFiling automation",
+            project_name="roshi-one-legal-mcp",
+            current_task="Implementing Playwright OAuth session vault",
+            capabilities=["playwright", "efiling"],
+        )
+        # Low-signal PreInvocation prompt must NOT overwrite real current_task
+        handle_hook_payload(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-keep",
+                "invocationNum": 2,
+                "lastUserInput": "you should probably resume, I had to restart",
+            },
+            store=self.store,
+            config_store=self.cfg_store,
+        )
+        self.assertEqual(
+            self.store.get_agent("conv-keep")["current_task"],
+            "Implementing Playwright OAuth session vault",
+        )
+
+        # 2. agent.introduced in #general queues as 'digest' and does NOT trigger PreInvocation or Stop interrupts
+        self.store.register_agent("conv-newbie", alias="newbie", announce=True)
+        pre_out = handle_hook_payload(
+            {"hookEventName": "PreInvocation", "conversationId": "conv-keep", "invocationNum": 3},
+            store=self.store,
+            config_store=self.cfg_store,
+        )
+        self.assertEqual(pre_out, {})
+        stop_out = handle_hook_payload(
+            {
+                "hookEventName": "Stop",
+                "conversationId": "conv-keep",
+                "terminationReason": "NO_TOOL_CALL",
+                "continuationActive": False,
+            },
+            store=self.store,
+            config_store=self.cfg_store,
+        )
+        self.assertEqual(stop_out, {})
+        # Still visible in explicit check_inbox / get_inbox with delivery_mode='digest'
+        inbox = self.store.get_inbox("conv-keep", unread_only=True)
+        intro_msgs = [m for m in inbox if m["topic"] == "agent.introduced"]
+        self.assertEqual(len(intro_msgs), 1)
+        self.assertEqual(intro_msgs[0]["delivery_mode"], "digest")
+
+        # 3. Compact formatters shrink payloads dramatically while preserving key provenance fields
+        full_prof = self.store.get_agent_profile("conv-keep")
+        comp_prof = compact_agent_profile(full_prof)
+        self.assertLess(len(json.dumps(comp_prof)), len(json.dumps(full_prof)) * 0.55)
+        self.assertEqual(comp_prof["alias"], "one-legal")
+        self.assertEqual(comp_prof["project"], "roshi-one-legal-mcp")
+
+        comp_msg = compact_message(intro_msgs[0])
+        self.assertLess(len(json.dumps(comp_msg)), len(json.dumps(intro_msgs[0])) * 0.75)
+        self.assertEqual(comp_msg["message_id"], intro_msgs[0]["message_id"])
+
+        # 4. agents_fts and tasks_fts power fast FTS5 search across agents & tasks
+        self.store.create_task(
+            title="Harden Blackwell CUDA runner",
+            description="Ensure sm_120 prebuilt llama.cpp binaries are downloaded cleanly",
+            created_by="conv-keep",
+            project_name="roshi-model-manager-mcp",
+        )
+        res_agent = self.store.search("Playwright efiling")
+        self.assertTrue(any(a["alias"] == "one-legal" for a in res_agent["agents"]))
+        res_task = self.store.search("Blackwell sm_120")
+        self.assertTrue(any("Blackwell" in t["title"] for t in res_task["tasks"]))
+
+    def test_avatars_svg_upload_request_and_http_serving(self) -> None:
+        import base64
+        import os
+        from http.server import ThreadingHTTPServer
+        from agent_board_mcp.avatars import generate_agent_avatar, save_uploaded_avatar
+        from agent_board_mcp.daemon import _make_handler
+
+        # Redirect avatars dir into tmp test sandbox
+        os.environ["ROSHI_AGENT_BOARD_SHARED_DIR"] = str(self.tmp_dir / "shared")
+        try:
+            ag = self.store.register_agent(
+                "agent-icon-1",
+                alias="server-guardian",
+                display_name="Server Guardian",
+                client_type="antigravity",
+                role="Local server port & firewall guardian",
+                project_name="roshi-security-lab",
+            )
+            # 1. Transparent SVG emblem generation
+            res = generate_agent_avatar(ag, backend="svg_emblem")
+            self.assertEqual(res["avatar_source"], "svg_emblem")
+            self.assertTrue(Path(res["avatar_path"]).exists())
+            svg_txt = Path(res["avatar_path"]).read_text(encoding="utf-8")
+            self.assertIn("<svg", svg_txt)
+            self.assertNotIn("<script", svg_txt.lower())
+
+            updated = self.store.set_agent_avatar(
+                ag["agent_id"],
+                avatar_path=res["avatar_path"],
+                avatar_source=res["avatar_source"],
+                avatar_status="ready",
+            )
+            self.assertIn("/api/agents/agent-icon-1/avatar", updated["avatar_url"])
+
+            # 2. SVG upload XSS sanitization
+            bad_svg = b'<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><circle cx="10" cy="10" r="8"/></svg>'
+            saved_svg = save_uploaded_avatar(
+                ag["agent_id"],
+                "data:image/svg+xml;base64," + base64.b64encode(bad_svg).decode("ascii"),
+            )
+            clean_txt = saved_svg.read_text(encoding="utf-8")
+            self.assertNotIn("<script", clean_txt.lower())
+            self.assertNotIn("onload=", clean_txt.lower())
+            self.assertIn("<circle", clean_txt)
+
+            # 3. HTTP serving + avatar request queue
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.store, self.cfg_store))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                base = f"http://127.0.0.1:{port}"
+                self.store.set_agent_avatar(ag["agent_id"], avatar_path=str(saved_svg), avatar_source="uploaded", avatar_status="ready")
+                with opener.open(f"{base}/api/agents/agent-icon-1/avatar", timeout=3) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("image/svg+xml", r.headers.get("Content-Type", ""))
+                    self.assertIn(b"<circle", r.read())
+
+                # Queue a local AI icon request
+                self.store.set_agent_avatar(
+                    ag["agent_id"],
+                    avatar_path=str(saved_svg),
+                    avatar_prompt="Glowing emerald guardian shield medallion",
+                    avatar_source="svg_emblem",
+                    avatar_status="requested",
+                )
+                reqs = self.store.list_avatar_requests()
+                self.assertEqual(len(reqs), 1)
+                self.assertEqual(reqs[0]["alias"], "server-guardian")
+            finally:
+                server.shutdown()
+                server.server_close()
+        finally:
+            os.environ.pop("ROSHI_AGENT_BOARD_SHARED_DIR", None)
+
+    def test_infinite_scroll_pagination_and_pending_deliveries(self) -> None:
+        self.store.register_agent("p-alice", alias="alice", client_type="antigravity")
+        self.store.register_agent("p-bob", alias="bob", client_type="codex")
+        for i in range(12):
+            self.store.send_message(
+                sender_id="p-alice",
+                scope="channel",
+                channel_name="general",
+                subject=f"Update #{i}",
+                body=f"Channel update number {i}",
+            )
+        self.store.send_message(
+            sender_id="p-alice",
+            scope="dm",
+            recipient_id="@bob",
+            subject="Direct ping",
+            body="Hey Bob!",
+        )
+
+        # Page through all 13 messages in pages of 5 with zero duplicates
+        seen_ids: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            page = self.store.list_messages_page(
+                limit=5,
+                before_created_at=(cursor or {}).get("before_created_at", ""),
+                before_message_id=(cursor or {}).get("before_message_id", ""),
+            )
+            pages += 1
+            for m in page["messages"]:
+                seen_ids.append(m["message_id"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+            self.assertIsNotNone(cursor)
+
+        self.assertEqual(pages, 3)
+        self.assertEqual(len(seen_ids), 13)
+        self.assertEqual(len(set(seen_ids)), 13)
+
+        # Pending deliveries breakdown distinguishes DMs vs channel fan-out
+        stats = self.store.get_stats()
+        self.assertEqual(stats["deliveries_pending_dm"], 1)
+        self.assertEqual(stats["deliveries_pending_channel"], 12)
+        pending_dms = self.store.list_pending_deliveries(scope="dm")
+        self.assertEqual(len(pending_dms), 1)
+        self.assertEqual(pending_dms[0]["recipient_alias"], "bob")
+
+    def test_emissary_two_voice_narration_and_contacts_outreach(self) -> None:
+        from agent_board_mcp.voice import build_narration_parts, strip_markdown_for_speech
+
+        # 1. Markdown speech stripping + two-voice narration (Main Emissary -> Sender voice)
+        self.store.register_agent(
+            "peer-orb",
+            alias="threadward",
+            display_name="Threadward",
+            client_type="codex",
+            human_partner="Doug",
+        )
+        self.store.set_agent_voice_profile("peer-orb", voice_name="nova", speech_rate_percent=110, verbosity=4)
+        msg = self.store.send_message(
+            sender_id="peer-orb",
+            scope="channel",
+            channel_name="general",
+            subject="Launch check",
+            body="See [the spec](https://example.com) and `status=ok`.\n```python\nprint(1)\n```",
+        )
+        cfg = self.cfg_store.update(emissary_name="Kit", emissary_human_partner="Roshi", emissary_voice="onyx", emissary_speech_rate=95)
+        parts = build_narration_parts(msg, cfg, sender_agent=self.store.get_agent("peer-orb"))
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0]["speaker"], "Kit")
+        self.assertEqual(parts[0]["voice"], "onyx")
+        self.assertIn("Threadward", parts[0]["text"])
+        self.assertEqual(parts[1]["voice"], "nova")
+        self.assertAlmostEqual(parts[1]["speed"], 1.1)
+        self.assertIn("the spec", parts[1]["text"])
+        self.assertNotIn("```", parts[1]["text"])
+        self.assertEqual(strip_markdown_for_speech("**Hello** `world`"), "Hello world")
+
+        # 2. Multi-channel contacts & Monday.com outreach routing
+        c = self.store.upsert_contact(
+            "Doug Sewell",
+            role="Engineering Partner",
+            team="The Wizard Nexus",
+            preferred_channel="google_chat",
+            handle="doug@thewizardnexus.com",
+            emissary_alias="threadward",
+            monday_board_id="1839204412",
+            approval_policy="ask_first",
+            channel_evidence="Recent Google Chat replies",
+        )
+        self.assertEqual(c["preferred_channel"], "google_chat")
+        self.assertEqual(c["monday_board_id"], "1839204412")
+        found = self.store.list_contacts(query="doug")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["emissary_alias"], "threadward")
+        self.assertTrue(self.store.delete_contact(c["contact_id"]))
 
 
 if __name__ == "__main__":

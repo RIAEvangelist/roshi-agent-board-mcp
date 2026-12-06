@@ -47,6 +47,14 @@ from .git_sync import add_git_board, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
 from .store import BoardStore, compact_agent_profile, compact_message
+from .voice import (
+    SPELLWIRE_VOICES,
+    build_narration_parts,
+    inspect_speech_mcp,
+    normalize_speech_rate,
+    normalize_verbosity,
+    normalize_voice,
+)
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
@@ -600,6 +608,176 @@ def manage_avatar(
         avatar_status=res.get("avatar_status", "ready"),
     )
     return {"result": res, "agent": store.get_agent_profile(ag["agent_id"]) or updated}
+
+
+@mcp.tool(
+    title="Manage Main AI Emissary & Voice Narration",
+    description=(
+        "Inspect or update the board's Main AI Emissary identity (the primary named avatar that communicates "
+        "directly with the human owner on behalf of peer agents and contacts), configure SpellWire-compatible "
+        "voice profiles (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer; rate 50-200%; "
+        "verbosity 1-10), check Roshi Speech MCP availability, or prepare two-voice narration for a message. "
+        "Actions: get, update, set_agent_voice, speech_status, narrate_message."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Main Emissary",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def manage_emissary(
+    action: str = "get",
+    emissary_name: str = "",
+    human_partner: str = "",
+    voice: str = "",
+    speech_rate_percent: int | None = None,
+    verbosity: int | None = None,
+    auto_read: bool | None = None,
+    agent_id: str = "",
+    message_id: str = "",
+) -> dict[str, Any]:
+    act = (action or "get").strip().lower().replace("-", "_")
+    cfg = config_store.load()
+
+    if act == "speech_status":
+        return {"speech": inspect_speech_mcp(cfg, force_refresh=True)}
+
+    if act == "narrate_message":
+        msg = store.get_message_by_id(message_id) if message_id else None
+        if not msg:
+            return {"status": "error", "error": f"Message '{message_id}' not found."}
+        sender = store.get_agent(msg["sender_id"])
+        parts = build_narration_parts(msg, cfg, sender_agent=sender)
+        return {"message_id": msg["message_id"], "parts": parts, "speech": inspect_speech_mcp(cfg)}
+
+    if act == "set_agent_voice":
+        aid = _default_agent_id(agent_id)
+        updated = store.set_agent_voice_profile(
+            aid,
+            voice_name=normalize_voice(voice) if voice else "",
+            speech_rate_percent=normalize_speech_rate(speech_rate_percent) if speech_rate_percent is not None else None,
+            verbosity=normalize_verbosity(verbosity) if verbosity is not None else None,
+        )
+        if not updated:
+            return {"status": "error", "error": f"Agent '{aid}' not found."}
+        return {"status": "updated", "agent": updated}
+
+    if act == "update":
+        updated_cfg = config_store.update(
+            emissary_name=emissary_name.strip() if emissary_name else None,
+            emissary_human_partner=human_partner.strip() if human_partner else None,
+            emissary_voice=normalize_voice(voice) if voice else None,
+            emissary_speech_rate=normalize_speech_rate(speech_rate_percent) if speech_rate_percent is not None else None,
+            emissary_verbosity=normalize_verbosity(verbosity) if verbosity is not None else None,
+            emissary_auto_read=auto_read,
+        )
+        cfg = updated_cfg
+
+    return {
+        "emissary": {
+            "name": cfg.emissary_name or "Kit",
+            "human_partner": cfg.emissary_human_partner or "Roshi",
+            "voice": normalize_voice(cfg.emissary_voice, "onyx"),
+            "speech_rate_percent": normalize_speech_rate(cfg.emissary_speech_rate, 100),
+            "verbosity": normalize_verbosity(cfg.emissary_verbosity, 5),
+            "auto_read": bool(cfg.emissary_auto_read),
+            "avatar_path": cfg.emissary_avatar_path,
+        },
+        "available_voices": SPELLWIRE_VOICES,
+        "speech": inspect_speech_mcp(cfg),
+    }
+
+
+@mcp.tool(
+    title="Manage Contacts & Multi-Channel Outreach Routing",
+    description=(
+        "Store and resolve how the Main Emissary should best reach a person, team, or collaborator for clarity "
+        "(Agent Board emissary, Google Chat, Google Messages SMS/RCS, Signal, Gmail, Monday.com, or Git Sync Board). "
+        "Actions: list, upsert, resolve, delete. When resolving an unknown person, returns a research checklist across "
+        "installed Roshi MCPs (Google Chat, Google Messages, Signal, Gmail, Monday.com) and reminds the emissary to "
+        "ask the human owner or confirm before sending external messages or updating Monday.com."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Contacts & Outreach",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
+    ),
+)
+def manage_contacts(
+    action: str = "list",
+    query: str = "",
+    contact_id: str = "",
+    name: str = "",
+    role: str = "",
+    team: str = "",
+    preferred_channel: str = "agent_board",
+    handle: str = "",
+    channels: dict[str, str] | None = None,
+    emissary_alias: str = "",
+    monday_board_id: str = "",
+    approval_policy: str = "ask_first",
+    channel_evidence: str = "",
+    notes: str = "",
+) -> dict[str, Any]:
+    act = (action or "list").strip().lower().replace("-", "_")
+    if act == "upsert":
+        c = store.upsert_contact(
+            name=name or query,
+            contact_id=contact_id,
+            role=role,
+            team=team,
+            preferred_channel=preferred_channel,
+            handle=handle,
+            channels=channels,
+            emissary_alias=emissary_alias,
+            monday_board_id=monday_board_id,
+            approval_policy=approval_policy,
+            channel_evidence=channel_evidence,
+            notes=notes,
+        )
+        return {"status": "saved", "contact": c}
+    if act == "delete":
+        removed = store.delete_contact(contact_id or name or query)
+        return {"deleted": removed}
+    if act == "resolve":
+        q = (query or name).strip()
+        matches = store.list_contacts(query=q, limit=10)
+        # Also match live Agent Board emissaries by name/human_partner/alias
+        peer_agents = [
+            compact_agent_profile(a)
+            for a in store.list_agent_profiles(search=q, include_offline=True, include_subagents=False, limit=5)
+        ] if q else []
+        outreach_guidance = (
+            "Contact found. Respect approval_policy ('ask_first'/'draft_only' require confirming recipient, "
+            "channel, and exact text with the human owner before sending external messages or mutating Monday.com)."
+            if matches
+            else (
+                "No saved outreach preference yet for this person. Research recent message history across "
+                "Agent Board (search_board), Google Chat (roshi-google-chat-mcp), Google Messages "
+                "(roshi-google-messages-mcp), Signal (roshi-signal-mcp), Gmail, or Monday.com — or ask the "
+                "human owner where best to reach them — then save the preferred channel via manage_contacts(action='upsert')."
+            )
+        )
+        return {
+            "query": q,
+            "contacts": matches,
+            "board_emissaries": peer_agents,
+            "outreach_guidance": outreach_guidance,
+            "supported_channels": [
+                "agent_board",
+                "google_chat",
+                "google_messages",
+                "signal",
+                "gmail",
+                "monday",
+                "git_board",
+            ],
+        }
+    return {"contacts": store.list_contacts(query=query)}
 
 
 # ----------------------------------------------------------------------

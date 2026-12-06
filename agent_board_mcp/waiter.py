@@ -62,12 +62,13 @@ def _check_matching_messages(
     min_priority: str,
     mark_delivered: bool,
 ) -> list[dict[str, Any]]:
-    # First check agent's inbox (DMs, joined channels, mentions, registered subscriptions)
+    # First check agent's inbox (DMs, joined channels, mentions, registered subscriptions — skip passive digest)
     inbox = store.get_inbox(
         agent_id,
         unread_only=True,
         include_delivered=False,
         min_priority=min_priority,
+        delivery_modes=["hook_inject", "standby_wake"],
         limit=25,
     )
     matched = [

@@ -1,6 +1,6 @@
 {
   "name": "roshi-agent-board-mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "100% local cross-project, cross-AI real-time message board and orchestration bus.",
   "author": {
     "name": "RIAEvangelist (Roshi)",

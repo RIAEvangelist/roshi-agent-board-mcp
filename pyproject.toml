@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "roshi-agent-board-mcp"
-version = "0.1.1"
+version = "0.2.0"
 description = "Roshi's Agent Board MCP — 100% local cross-project, cross-AI real-time message board, pub/sub topic bus, task delegation, chat bifurcation, and shared blackboard for Antigravity, Codex, Claude Code, Hermes, and custom agents."
 readme = "README.md"
 license = "MIT"

@@ -19,6 +19,7 @@ DEFAULT_PORT = 8785
 CANONICAL_DAEMON_HOSTNAME = "roshi.board.local"
 CANONICAL_DAEMON_URL = f"https://{CANONICAL_DAEMON_HOSTNAME}"
 CANONICAL_SPEECH_URL = "https://roshi.speech.local"
+CANONICAL_MODELS_URL = "https://roshi.models.local"
 
 
 def get_state_dir() -> Path:
@@ -31,6 +32,12 @@ def get_state_dir() -> Path:
 def get_shared_dir() -> Path:
     raw = os.environ.get("ROSHI_AGENT_BOARD_SHARED_DIR")
     path = Path(raw).expanduser() if raw else (Path.home() / "RoshiAgentBoard")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_avatars_dir() -> Path:
+    path = get_shared_dir() / "avatars"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -72,6 +79,15 @@ class BoardSettings:
     speech_alert_enabled: bool = False
     speech_daemon_url: str = CANONICAL_SPEECH_URL
     speech_alert_min_priority: str = "urgent"
+    image_gen_url: str = ""
+    image_gen_backend: str = "auto"
+    emissary_name: str = "Kit"
+    emissary_human_partner: str = "Roshi"
+    emissary_voice: str = "onyx"
+    emissary_speech_rate: int = 100
+    emissary_verbosity: int = 5
+    emissary_auto_read: bool = False
+    emissary_avatar_path: str = ""
     default_channels: list[str] = field(default_factory=lambda: ["general", "announcements"])
 
     @property

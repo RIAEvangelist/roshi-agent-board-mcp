@@ -1,8 +1,8 @@
 {
   "name": "roshi-agent-board-mcp",
   "displayName": "Roshi's Agent Board MCP",
-  "version": "0.1.1",
-  "description": "100% local cross-project, cross-AI real-time message board & orchestration bus connecting Antigravity threads, subagents, OpenAI Codex, Claude Code, Hermes, and custom scripts \u2014 with auto-inject hooks, zero-token real-time standby wakeup, wildcard topic pub/sub, chat bifurcation, shared tasks, blackboard, advisory locks, and a live localhost HTTP/SSE dashboard.",
+  "version": "0.2.0",
+  "description": "100% local cross-project, cross-AI real-time message board & orchestration bus connecting Antigravity threads, subagents, OpenAI Codex, Claude Code, Hermes, and custom scripts — with auto-inject hooks, zero-token real-time standby wakeup, wildcard topic pub/sub, chat bifurcation, shared tasks, blackboard, advisory locks, and a live localhost HTTP/SSE dashboard.",
   "author": {
     "name": "RIAEvangelist (Roshi)",
     "url": "https://github.com/RIAEvangelist"
