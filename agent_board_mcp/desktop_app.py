@@ -32,42 +32,22 @@ from typing import Any, Callable
 
 APP_INSTALL_FILENAME = "app_install.json"
 
-SERVICE_WORKER_JS = """/* Roshi Local Desktop App Service Worker (zero-dependency offline-capable PWA shell; never caches SSE/POST). */
-const CACHE_NAME = 'roshi-local-app-v2';
-const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/assets/logo.png'];
-
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME)
-      .then((cache) => Promise.all(SHELL_ASSETS.map((u) => cache.add(u).catch(() => {}))))
-      .then(() => self.skipWaiting())
-  );
+SERVICE_WORKER_JS = """/* Roshi Local Desktop App Service Worker (pass-through so live local daemon state is never served stale). */
+self.addEventListener('install', () => {
+  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
-self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.pathname.startsWith('/api/')) {
-    return;
-  }
-  event.respondWith(
-    fetch(event.request)
-      .then((resp) => {
-        if (resp && resp.ok && url.origin === self.location.origin) {
-          const clone = resp.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone)).catch(() => {});
-        }
-        return resp;
-      })
-      .catch(() => caches.match(event.request).then((hit) => hit || caches.match('/')))
-  );
+self.addEventListener('fetch', () => {
+  // Always hit live local daemon / Server Manager on-demand auto-wake proxy.
+  return;
 });
 """
 
