@@ -25,13 +25,22 @@ from . import __version__
 from .avatars import (
     build_avatar_prompt,
     generate_agent_avatar,
+    generate_emissary_logo,
     generate_svg_emblem,
     inspect_local_image_gen,
     resolve_safe_avatar_file,
     save_uploaded_avatar,
+    save_uploaded_emissary_logo,
 )
 from .clients import get_client_snippets
-from .config import BoardSettings, CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_daemon_state_path
+from .config import (
+    BoardSettings,
+    CANONICAL_DAEMON_HOSTNAME,
+    ConfigStore,
+    ensure_emissary_identity,
+    get_daemon_state_path,
+    pick_emissary_name,
+)
 from .desktop_app import (
     SERVICE_WORKER_JS,
     build_manifest_json,
@@ -41,7 +50,7 @@ from .desktop_app import (
     open_dashboard_window,
     render_app_install_widget,
 )
-from .git_sync import add_git_board, sync_git_board
+from .git_sync import add_git_board, discover_local_spellwire_repos, sync_git_board
 from .hosting import (
     get_hosting_info,
     is_request_loopback,
@@ -49,8 +58,15 @@ from .hosting import (
     set_hosting_mode,
     verify_bearer_header,
 )
+from .lifecycle import (
+    get_lifecycle_status,
+    mark_thread_for_archive,
+    reincarnate_thread,
+    run_lifecycle_sweep,
+    star_thread,
+)
 from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
-from .store import PRIORITIES, BoardStore, normalize_priority
+from .store import PRIORITIES, BoardStore, normalize_priority, utc_now
 from .voice import (
     SPELLWIRE_VOICES,
     build_narration_parts,
@@ -197,11 +213,72 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     transition: border-color 0.15s ease, background 0.15s ease;
   }
   .emissary-pill:hover { border-color: var(--gold); background: rgba(223, 193, 123, 0.14); }
+  .lifecycle-pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px 4px 9px;
+    border-radius: 999px; font-size: 12px; cursor: pointer; font-family: inherit;
+    transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease, color 0.18s ease;
+  }
+  .lifecycle-pill.is-off {
+    background: rgba(100, 116, 139, 0.12);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .lifecycle-pill.is-off:hover { border-color: var(--gold-soft); color: var(--text); }
+  .lifecycle-pill.is-on {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.20));
+    border: 1px solid rgba(52, 211, 153, 0.85);
+    color: #ecfdf5;
+    box-shadow: 0 0 14px rgba(52, 211, 153, 0.32), inset 0 0 8px rgba(52, 211, 153, 0.15);
+  }
+  .lifecycle-pill.is-on:hover {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.36), rgba(56, 189, 248, 0.28));
+    box-shadow: 0 0 18px rgba(52, 211, 153, 0.48);
+  }
+  .lc-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+    background: #64748b; transition: background 0.18s ease, box-shadow 0.18s ease;
+  }
+  .lifecycle-pill.is-on .lc-dot {
+    background: #34d399; box-shadow: 0 0 8px #34d399;
+  }
+  .lc-state-chip {
+    font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.05em;
+    padding: 1px 7px; border-radius: 999px; text-transform: uppercase;
+  }
+  .lifecycle-pill.is-off .lc-state-chip {
+    background: rgba(100, 116, 139, 0.22); color: var(--muted); border: 1px solid rgba(148, 163, 184, 0.25);
+  }
+  .lifecycle-pill.is-on .lc-state-chip {
+    background: #34d399; color: #052e1c; border: 1px solid #6ee7b7;
+  }
+  .lc-toggle-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 12px; margin: 8px 0 12px; border-radius: 10px; cursor: pointer;
+    border: 1px solid var(--border); background: rgba(15, 23, 42, 0.55);
+    transition: border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+  }
+  .lc-toggle-card.is-on {
+    border-color: rgba(52, 211, 153, 0.85);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(56, 189, 248, 0.14));
+    box-shadow: 0 0 12px rgba(52, 211, 153, 0.22);
+  }
   .emissary-orb {
-    width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center;
+    width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; overflow: hidden;
     background: linear-gradient(135deg, rgba(223,193,123,0.32), rgba(146,155,255,0.32));
     border: 1px solid var(--gold-soft); color: var(--gold); font-size: 12px; font-weight: 700;
   }
+  .emissary-orb img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
+  .emissary-logo-box {
+    display: flex; align-items: center; gap: 14px; padding: 10px 12px; margin-bottom: 12px;
+    border-radius: 12px; background: rgba(9, 13, 25, 0.55); border: 1px solid var(--border);
+  }
+  .emissary-logo-preview {
+    width: 64px; height: 64px; border-radius: 50%; flex-shrink: 0; display: grid; place-items: center;
+    overflow: hidden; background: linear-gradient(135deg, rgba(223,193,123,0.28), rgba(146,155,255,0.28));
+    border: 2px solid var(--gold-soft); color: var(--gold); font-size: 24px; font-weight: 700;
+    box-shadow: 0 0 18px rgba(223, 193, 123, 0.22);
+  }
+  .emissary-logo-preview img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
   .voice-console {
     position: fixed; right: 20px; bottom: 20px; z-index: 65; width: min(400px, calc(100vw - 32px));
     background: rgba(17, 26, 43, 0.97); border: 1px solid var(--gold-soft); border-radius: 14px;
@@ -366,17 +443,17 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   .profile-card:hover { border-color: var(--gold-soft); }
   .profile-head { display: flex; gap: 12px; align-items: flex-start; }
   .avatar {
-    width: 52px; height: 52px; border-radius: 13px; flex-shrink: 0; overflow: hidden;
+    width: 52px; height: 52px; border-radius: 50%; flex-shrink: 0; overflow: hidden;
     display: grid; place-items: center; font-weight: 800; font-size: 16px; cursor: pointer;
-    background: linear-gradient(135deg, rgba(56,189,248,0.18), rgba(212,168,83,0.22));
-    border: 1px solid var(--gold-soft); color: var(--gold); font-family: var(--mono);
+    background: linear-gradient(135deg, rgba(146,155,255,0.18), rgba(223,193,123,0.22));
+    border: 1.5px solid var(--gold-soft); color: var(--gold); font-family: var(--mono);
     transition: transform 0.12s ease, border-color 0.15s ease;
   }
   .avatar:hover { transform: scale(1.04); border-color: var(--gold); }
-  .avatar.has-img { background: transparent; border-color: rgba(212, 168, 83, 0.25); }
-  .avatar img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .avatar.has-img { background: transparent; border-color: rgba(223, 193, 123, 0.35); }
+  .avatar img { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: 50%; }
   .msg-avatar {
-    width: 22px; height: 22px; border-radius: 6px; object-fit: contain;
+    width: 22px; height: 22px; border-radius: 50%; object-fit: cover;
     vertical-align: middle; flex-shrink: 0;
   }
   .icon-studio {
@@ -535,6 +612,12 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     <kbd>Ctrl K</kbd>
   </label>
   <div class="row" style="gap:8px;flex-wrap:wrap;">
+    <button type="button" class="lifecycle-pill is-off" id="btn-lifecycle" onclick="openLifecycleModal()" title="Thread Lifecycle, ★ Stars, 💀 Archival (OFF by default) &amp; 🔥 Reincarnation">
+      <span class="lc-dot"></span>
+      <span style="font-size:14px;color:var(--gold);">★</span>
+      <strong>Lifecycle</strong>
+      <span class="lc-state-chip" id="lifecycle-hdr-sub">OFF</span>
+    </button>
     <button type="button" class="emissary-pill" id="btn-emissary" onclick="openEmissaryModal()" title="Configure your Main AI Emissary & Voice Narration">
       <span class="emissary-orb" id="emissary-orb">K</span>
       <span><strong id="emissary-hdr-name">Kit</strong> <span class="sub" id="emissary-hdr-sub">for Roshi</span></span>
@@ -827,6 +910,9 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
           <button class="btn-ghost" id="g-sync-all">Sync All Now</button>
         </div>
         <div id="gitboards-list"></div>
+        <h3 style="margin-top:16px;">SpellWire v3 Repositories (Auto-Discovered Locally)</h3>
+        <div class="sub" style="margin-bottom:8px;">Connect existing SpellWire internal or public message ledgers to import historical threads &amp; identities directly onto the Living Wire.</div>
+        <div id="spellwire-repos-list"></div>
       </div>
     </div>
   </section>
@@ -870,8 +956,26 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       <h2>Main AI Emissary &amp; Voice</h2>
       <button class="btn-ghost" onclick="closeEmissaryModal()">Close</button>
     </div>
-    <div class="sub" style="margin-bottom:12px;">
-      Your Main Emissary is the primary named AI avatar that speaks with you directly on behalf of peer agents and contacts, introducing each message in its own voice before switching to the sender's voice.
+    <div class="sub" style="margin-bottom:10px;">
+      Your Main Emissary is the primary named AI avatar that speaks with you directly on behalf of peer agents and contacts. Fresh installs automatically self-name if not named yet, and can generate their own crest logo locally.
+    </div>
+    <div class="emissary-logo-box">
+      <div class="emissary-logo-preview" id="em-logo-preview">K</div>
+      <div style="flex:1;min-width:0;">
+        <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+          <strong style="font-size:13px;color:var(--gold);">Emissary Crest Logo</strong>
+          <span class="sub" id="em-logo-source"></span>
+        </div>
+        <input id="em-logo-prompt" placeholder="Optional logo prompt (blank = auto-crafted celestial crest)" style="margin-bottom:6px;font-size:12px;">
+        <div class="row" style="flex-wrap:wrap;gap:6px;">
+          <button type="button" class="btn" style="padding:5px 10px;font-size:11.5px;" onclick="generateEmissaryLogoUI('auto')">Generate Logo (Local AI)</button>
+          <label class="btn-ghost" style="display:inline-flex;align-items:center;cursor:pointer;font-size:11.5px;">
+            Upload Logo
+            <input type="file" accept="image/png,image/svg+xml,image/webp,image/jpeg" style="display:none;" onchange="uploadEmissaryLogoFile(this)">
+          </label>
+          <button type="button" class="btn-ghost" style="font-size:11.5px;" onclick="selfNameEmissaryUI()" title="Let this Emissary choose a fresh name for itself">Self-Name</button>
+        </div>
+      </div>
     </div>
     <div class="row">
       <div style="flex:1">
@@ -919,6 +1023,69 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       <div class="row">
         <span id="em-feedback" class="sub"></span>
         <button class="btn" onclick="saveEmissarySettings()">Save Emissary</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="lifecycle-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeLifecycleModal()">
+  <div class="modal-card" style="max-width:640px;">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <h2>★ Thread Lifecycle &amp; Rotating Archival</h2>
+      <button class="btn-ghost" onclick="closeLifecycleModal()">Close</button>
+    </div>
+    <div class="sub" style="margin-bottom:10px;">
+      Rotating archival is <strong>OFF by default</strong> and syncs sidebar titles/archival for <strong>Antigravity threads only</strong> (no surprises on Codex, Claude Code, or Hermes). Never touches ⭐ starred, pinned, automations/daemons, active/standby, blocked/open-task, active-lock, unacked-DM, or unread-completion (blue-dot) threads.
+    </div>
+    <label class="lc-toggle-card" id="lc-toggle-card">
+      <span style="display:flex;align-items:center;gap:10px;color:var(--text);font-size:12.5px;">
+        <input id="lc-enabled" type="checkbox" style="width:auto;margin:0;accent-color:#34d399;" onchange="applyLifecycleVisualState(this.checked)">
+        <span><strong>Enable Rotating Archival</strong> <span class="sub">(auto-mark inactive Antigravity threads with 💀, then archive after grace period)</span></span>
+      </span>
+      <span class="pill" id="lc-modal-pill">OFF</span>
+    </label>
+    <div class="row">
+      <div style="flex:1">
+        <label class="sub">Mark 💀 after inactivity (days)</label>
+        <input id="lc-mark-days" type="number" min="1" step="1" value="28">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Archive after 💀 grace (days)</label>
+        <input id="lc-grace-days" type="number" min="1" step="1" value="7">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Strip 🔥 rebirth after (hours)</label>
+        <input id="lc-reinc-hours" type="number" min="0.5" step="0.5" value="3">
+      </div>
+    </div>
+    <div class="row">
+      <div style="flex:1">
+        <label class="sub">Star Prefix</label>
+        <input id="lc-star-prefix" value="★">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Archival Mark Prefix</label>
+        <input id="lc-skull-prefix" value="💀">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Reincarnated Prefix</label>
+        <input id="lc-phoenix-prefix" value="🔥">
+      </div>
+      <div style="flex:1">
+        <label class="sub">Expire Idle #ch (hrs)</label>
+        <input id="lc-deliv-hours" type="number" min="0" step="0.5" value="2">
+      </div>
+    </div>
+    <div id="lc-status-box" class="reach-box" style="margin:10px 0;">Loading lifecycle status...</div>
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      <div class="row" style="flex-wrap:wrap;gap:6px;">
+        <button class="btn-ghost" onclick="pruneStaleDeliveries()">Prune Stale #general Deliveries</button>
+        <button class="btn-ghost" onclick="runLifecycleSweepUI(true)">Preview Sweep (Dry Run)</button>
+        <button class="btn-ghost" onclick="runLifecycleSweepUI(false)">Run Sweep Now</button>
+      </div>
+      <div class="row">
+        <span id="lc-feedback" class="sub"></span>
+        <button class="btn" onclick="saveLifecycleSettings()">Save Policy</button>
       </div>
     </div>
   </div>
@@ -1531,6 +1698,16 @@ function renderAgentsDirectory(allAgents) {
     const avBadge = a.avatar_status === 'requested'
       ? `<span class="badge b-high" title="Queued for local AI image generation">AI Icon Requested</span>`
       : (a.avatar_source === 'local_ai' ? `<span class="badge b-active">Local AI Icon</span>` : '');
+    const isAgHost = (a.client_type || '').toLowerCase() === 'antigravity' && !a.is_subagent;
+    const isStarred = !!a.protected || a.lifecycle_state === 'starred';
+    const isMarkedArch = a.lifecycle_state === 'marked_archive' || !!a.marked_for_archive_at;
+    const isReinc = !!a.reincarnated_at;
+    const lcBadges = [
+      isStarred ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);" title="Protected from rotating archival">★ Protected</span>` : '',
+      isMarkedArch ? `<span class="badge b-urgent" title="Marked for archival — click Rescue to remove 💀">💀 Archival Queue</span>` : '',
+      isReinc ? `<span class="badge b-high" title="Freshly reincarnated successor (temporary 🔥 marker)">🔥 Reincarnated</span>` : '',
+      a.awaiting_human_review ? `<span class="badge" style="color:var(--accent);" title="Completed but not yet opened by human (blue-dot guard)">● Needs Review</span>` : '',
+    ].filter(Boolean).join('');
     const defaultPrompt = a.avatar_prompt || `Minimal Zen medallion icon for ${title}${a.project_name ? ' (' + a.project_name + ')' : ''}${a.role ? ' — ' + a.role : ''}`;
     return `
       <div class="profile-card">
@@ -1542,6 +1719,7 @@ function renderAgentsDirectory(allAgents) {
             <div class="meta" style="margin-top:5px;margin-bottom:0;">
               <span class="badge b-${esc(a.client_type)}">${esc(a.client_type)}</span>
               <span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
+              ${lcBadges}
               ${avBadge}
               ${a.human_partner ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);">for ${esc(a.human_partner)}</span>` : ''}
               ${a.project_name ? `<span class="badge">proj:${esc(a.project_name)}</span>` : ''}
@@ -1585,6 +1763,12 @@ function renderAgentsDirectory(allAgents) {
 
         <div class="profile-actions">
           <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="openDmTo('${esc(a.alias)}')">DM @${esc(a.alias)}</button>
+          <button class="btn-ghost" onclick="toggleStarThread('${esc(a.agent_id)}', ${isStarred ? 'false' : 'true'})" title="${isStarred ? 'Remove ★ protection' : 'Add ★ to title and protect from archival'}">${isStarred ? 'Unstar ★' : '★ Star'}</button>
+          ${isAgHost ? (isMarkedArch
+            ? `<button class="btn-ghost" style="border-color:var(--green);color:var(--green);" onclick="toggleMarkArchiveThread('${esc(a.agent_id)}', false)">Rescue (Remove 💀)</button>`
+            : `<button class="btn-ghost" onclick="toggleMarkArchiveThread('${esc(a.agent_id)}', true)" title="Mark with 💀 for archival after 7-day grace">💀 Mark Archive</button>`) : ''}
+          ${(isAgHost && (a.status === 'idle' || a.status === 'archived' || a.status === 'offline'))
+            ? `<button class="btn-ghost" onclick="reincarnateThreadUI('${esc(a.agent_id)}', '${esc(a.alias)}')" title="Spawn fresh 🔥 successor in this project with predecessor transcript">🔥 Wake Successor</button>` : ''}
           <button class="btn-ghost" onclick="toggleIconStudio('${esc(a.agent_id)}')">Generate Icon</button>
           <button class="btn-ghost" onclick="copyDmSnippet('${esc(a.alias)}', this)">Copy DM Call</button>
           <button class="btn-ghost" onclick="toggleEditProfile('${esc(a.agent_id)}')">Edit Profile</button>
@@ -1741,7 +1925,60 @@ function renderOverview(data) {
   `).join('') : '<div class="empty">No Git sync boards connected yet. Connect a private Git repo to sync across machines or your whole team with full Git auditability.</div>';
 
   renderContactsList(data.contacts || []);
+  renderSpellwireRepos(data.spellwire_repos || [], data.git_boards || []);
   if (data.emissary) applyEmissaryUI(data.emissary);
+  if (data.lifecycle_policy) applyLifecycleVisualState(!!data.lifecycle_policy.rotating_archival_enabled);
+}
+
+function renderSpellwireRepos(repos, connected) {
+  const el = $('#spellwire-repos-list');
+  if (!el) return;
+  if (!repos.length) {
+    el.innerHTML = '<div class="sub">No local SpellWire message checkouts found. You can still paste any SpellWire Git URL or local checkout path on the left.</div>';
+    return;
+  }
+  const connectedPaths = new Set((connected || []).map(b => (b.repo_path || '').toLowerCase()));
+  el.innerHTML = repos.map(r => {
+    const isConn = connectedPaths.has((r.repo_path || '').toLowerCase());
+    return `
+      <div class="item">
+        <div class="meta">
+          <strong>${esc(r.display_name)}</strong>
+          <span class="badge b-standby">SpellWire v3</span>
+          <span class="badge">${esc(r.visibility)}</span>
+          ${isConn
+            ? `<span class="badge b-active" style="margin-left:auto;">Connected</span>`
+            : `<button class="btn" style="margin-left:auto;padding:4px 10px;font-size:11.5px;" onclick="connectSpellwireRepo('${esc(r.name)}', '${esc(r.repo_path.replace(/\\/g, '\\\\'))}', '${esc(r.visibility)}')">Connect &amp; Import</button>`}
+        </div>
+        <div class="sub"><code>${esc(r.repo_path)}</code></div>
+      </div>`;
+  }).join('');
+}
+
+async function connectSpellwireRepo(name, repoPath, visibility) {
+  const fb = $('#g-feedback');
+  if (fb) fb.textContent = 'Connecting & importing SpellWire ledger...';
+  await api('/api/git-boards', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ board_name: name, repo_path: repoPath, visibility, channels: ['*'], auto_sync_seconds: 0 }),
+  });
+  await api('/api/git-boards/sync', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ board_name: name, direction: 'pull' }),
+  });
+  if (fb) { fb.textContent = 'SpellWire ledger imported!'; setTimeout(() => fb.textContent = '', 3000); }
+  refresh();
+}
+
+async function allowMessageOnce(messageId) {
+  await api('/api/screening/allow-once', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ message_id: messageId, approved_by: _emissaryState.human_partner || 'human' }),
+  });
+  refresh();
 }
 
 let _emissaryState = { name: 'Kit', human_partner: 'Roshi', voice: 'onyx', speech_rate_percent: 100, verbosity: 5, auto_read: false };
@@ -1751,16 +1988,75 @@ let _narrationRunId = 0;
 function applyEmissaryUI(em) {
   if (!em) return;
   _emissaryState = Object.assign({}, _emissaryState, em);
-  const name = _emissaryState.name || 'Kit';
-  const human = _emissaryState.human_partner || 'Roshi';
+  const name = _emissaryState.name || 'Emissary';
+  const human = _emissaryState.human_partner || '';
+  const initial = name.slice(0, 1).toUpperCase() || 'E';
   if ($('#emissary-hdr-name')) $('#emissary-hdr-name').textContent = name;
-  if ($('#emissary-hdr-sub')) $('#emissary-hdr-sub').textContent = 'for ' + human;
-  if ($('#emissary-orb')) $('#emissary-orb').textContent = name.slice(0, 1).toUpperCase();
+  if ($('#emissary-hdr-sub')) $('#emissary-hdr-sub').textContent = human ? ('for ' + human) : (_emissaryState.self_named ? 'self-named' : 'Emissary');
+  const avUrl = _emissaryState.avatar_url || '';
+  const orbHtml = avUrl
+    ? `<img src="${esc(avUrl)}" alt="${esc(name)}" onerror="this.replaceWith(document.createTextNode('${esc(initial)}'))">`
+    : esc(initial);
+  if ($('#emissary-orb')) $('#emissary-orb').innerHTML = orbHtml;
+  if ($('#em-logo-preview')) $('#em-logo-preview').innerHTML = orbHtml;
+  if ($('#em-logo-source')) {
+    const src = _emissaryState.avatar_source || '';
+    $('#em-logo-source').textContent = src ? (src === 'local_ai' ? 'Local AI (FLUX.1 Schnell)' : src) : 'No logo yet';
+  }
   const sm = $('#c-sender-mode');
   if (sm && sm.options.length >= 2) {
-    sm.options[0].textContent = `From ${human} (Human)`;
-    sm.options[1].textContent = `From ${name} (Emissary for ${human})`;
+    sm.options[0].textContent = human ? `From ${human} (Human)` : 'From Human';
+    sm.options[1].textContent = human ? `From ${name} (Emissary for ${human})` : `From ${name} (Emissary)`;
   }
+}
+
+async function generateEmissaryLogoUI(backend) {
+  if ($('#em-feedback')) $('#em-feedback').textContent = 'Generating Emissary logo on local GPU...';
+  try {
+    const prompt = ($('#em-logo-prompt')?.value || '').trim();
+    const res = await api('/api/emissary/avatar/generate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ prompt, style: 'emblem', backend: backend || 'auto' }),
+    });
+    if (res.emissary) applyEmissaryUI(res.emissary);
+    if ($('#em-feedback')) $('#em-feedback').textContent = 'Emissary logo ready!';
+  } catch (err) {
+    if ($('#em-feedback')) $('#em-feedback').textContent = 'Logo error: ' + err.message;
+  }
+}
+
+async function uploadEmissaryLogoFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await api('/api/emissary/avatar/upload', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ data_b64: String(reader.result || ''), mime_type: file.type, filename: file.name }),
+      });
+      if (res.emissary) applyEmissaryUI(res.emissary);
+      if ($('#em-feedback')) $('#em-feedback').textContent = 'Uploaded!';
+    } catch (err) {
+      if ($('#em-feedback')) $('#em-feedback').textContent = 'Upload failed: ' + err.message;
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function selfNameEmissaryUI() {
+  const res = await api('/api/emissary/self-name', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ force: true }),
+  });
+  if (res.emissary) {
+    applyEmissaryUI(res.emissary);
+    if ($('#em-name')) $('#em-name').value = res.emissary.name || '';
+  }
+  if ($('#em-feedback')) $('#em-feedback').textContent = `Self-named as ${res.emissary?.name || ''}!`;
 }
 
 async function openEmissaryModal() {
@@ -1769,8 +2065,9 @@ async function openEmissaryModal() {
     const res = await api('/api/emissary');
     if (res.emissary) applyEmissaryUI(res.emissary);
     _speechMcpOnline = !!res.speech?.speech_mcp_online;
-    if ($('#em-name')) $('#em-name').value = _emissaryState.name || 'Kit';
-    if ($('#em-human')) $('#em-human').value = _emissaryState.human_partner || 'Roshi';
+    if ($('#em-name')) $('#em-name').value = _emissaryState.name || '';
+    if ($('#em-human')) $('#em-human').value = _emissaryState.human_partner || '';
+    if ($('#em-logo-prompt')) $('#em-logo-prompt').value = _emissaryState.avatar_prompt || '';
     if ($('#em-voice')) $('#em-voice').value = _emissaryState.voice || 'onyx';
     if ($('#em-rate')) { $('#em-rate').value = _emissaryState.speech_rate_percent || 100; $('#em-rate-lbl').textContent = $('#em-rate').value + '%'; }
     if ($('#em-verb')) { $('#em-verb').value = _emissaryState.verbosity || 5; $('#em-verb-lbl').textContent = $('#em-verb').value + '/10'; }
@@ -1785,6 +2082,146 @@ async function openEmissaryModal() {
 
 function closeEmissaryModal() {
   $('#emissary-modal')?.classList.add('hidden');
+}
+
+function applyLifecycleVisualState(enabled) {
+  const on = !!enabled;
+  const btn = $('#btn-lifecycle');
+  if (btn) {
+    btn.classList.toggle('is-on', on);
+    btn.classList.toggle('is-off', !on);
+  }
+  if ($('#lifecycle-hdr-sub')) {
+    $('#lifecycle-hdr-sub').textContent = on ? 'ON' : 'OFF';
+  }
+  const card = $('#lc-toggle-card');
+  if (card) card.classList.toggle('is-on', on);
+  const mp = $('#lc-modal-pill');
+  if (mp) {
+    mp.textContent = on ? 'ACTIVE' : 'OFF';
+    mp.className = on ? 'pill ok' : 'pill';
+  }
+}
+
+async function refreshLifecycleStatusUI() {
+  try {
+    const res = await api('/api/lifecycle/status');
+    const p = res.policy || {};
+    const c = res.counts || {};
+    const b = res.antigravity_bridge || {};
+    applyLifecycleVisualState(!!p.rotating_archival_enabled);
+    if ($('#lc-enabled')) $('#lc-enabled').checked = !!p.rotating_archival_enabled;
+    if ($('#lc-mark-days')) $('#lc-mark-days').value = p.archive_mark_after_days ?? 28;
+    if ($('#lc-grace-days')) $('#lc-grace-days').value = p.archive_grace_days ?? 7;
+    if ($('#lc-reinc-hours')) $('#lc-reinc-hours').value = p.reincarnate_badge_hours ?? 3;
+    if ($('#lc-star-prefix')) $('#lc-star-prefix').value = p.star_prefix || '★';
+    if ($('#lc-skull-prefix')) $('#lc-skull-prefix').value = p.archive_mark_prefix || '💀';
+    if ($('#lc-phoenix-prefix')) $('#lc-phoenix-prefix').value = p.reincarnate_prefix || '🔥';
+    if ($('#lc-deliv-hours')) $('#lc-deliv-hours').value = p.delivery_expire_idle_hours ?? 2;
+    if ($('#lc-status-box')) {
+      $('#lc-status-box').innerHTML = `
+        <strong>Counts:</strong> ⭐ ${esc(c.starred || 0)} starred &bull; 💀 ${esc(c.marked_archive || 0)} marked &bull; 🔥 ${esc(c.reincarnated_active_badge || 0)} reincarnated &bull; ${esc(c.archived || 0)} archived &bull; ● ${esc(c.awaiting_human_review || 0)} awaiting review<br>
+        <strong>Prunable Stale #general Deliveries:</strong> ${esc(res.stale_channel_deliveries_prunable || 0)} <span class="sub">(DMs &amp; @mentions are always preserved)</span><br>
+        <strong>Antigravity Sidebar Bridge:</strong> ${b.reachable ? '<span style="color:var(--green);">Connected</span>' : (b.available ? '<span style="color:var(--amber);">Snapshot present (unreachable)</span>' : '<span class="sub">Waiting for Antigravity hook refresh</span>')}
+      `;
+    }
+  } catch (err) {
+    if ($('#lc-status-box')) $('#lc-status-box').textContent = 'Error loading lifecycle status: ' + err.message;
+  }
+}
+
+async function openLifecycleModal() {
+  $('#lifecycle-modal')?.classList.remove('hidden');
+  await refreshLifecycleStatusUI();
+}
+
+function closeLifecycleModal() {
+  $('#lifecycle-modal')?.classList.add('hidden');
+}
+
+async function saveLifecycleSettings() {
+  const payload = {
+    rotating_archival_enabled: !!$('#lc-enabled')?.checked,
+    archive_mark_after_days: parseFloat($('#lc-mark-days')?.value || '28') || 28,
+    archive_grace_days: parseFloat($('#lc-grace-days')?.value || '7') || 7,
+    reincarnate_badge_hours: parseFloat($('#lc-reinc-hours')?.value || '3') || 3,
+    star_prefix: ($('#lc-star-prefix')?.value || '★').trim(),
+    archive_mark_prefix: ($('#lc-skull-prefix')?.value || '💀').trim(),
+    reincarnate_prefix: ($('#lc-phoenix-prefix')?.value || '🔥').trim(),
+    delivery_expire_idle_hours: parseFloat($('#lc-deliv-hours')?.value || '2'),
+  };
+  await api('/api/lifecycle/configure', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  await refreshLifecycleStatusUI();
+  if ($('#lc-feedback')) {
+    $('#lc-feedback').textContent = 'Saved!';
+    setTimeout(() => { if ($('#lc-feedback')) $('#lc-feedback').textContent = ''; }, 2000);
+  }
+}
+
+async function pruneStaleDeliveries() {
+  const res = await api('/api/lifecycle/sweep-deliveries', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({dry_run: false}),
+  });
+  if ($('#lc-feedback')) $('#lc-feedback').textContent = `Pruned ${res.deliveries_expired || 0} stale #general deliveries`;
+  await refreshLifecycleStatusUI();
+  refresh();
+}
+
+async function runLifecycleSweepUI(dryRun) {
+  const res = await api('/api/lifecycle/sweep', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({dry_run: !!dryRun}),
+  });
+  const tag = dryRun ? 'Dry-run' : 'Sweep';
+  const msg = `${tag}: ${res.deliveries_expired || 0} stale deliv, ${(res.phoenix_badges_cleared || []).length} 🔥 cleared, ${(res.marked_for_archive || []).length} 💀 marked, ${(res.archived || []).length} archived`;
+  if ($('#lc-feedback')) $('#lc-feedback').textContent = msg;
+  await refreshLifecycleStatusUI();
+  if (!dryRun) refresh();
+}
+
+async function toggleStarThread(agentId, star) {
+  const res = await api('/api/lifecycle/star', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({agent_id: agentId, star: !!star}),
+  });
+  refresh();
+  if (res.note && !res.host_sidebar_synced) console.info(res.note);
+}
+
+async function toggleMarkArchiveThread(agentId, mark) {
+  const res = await api('/api/lifecycle/mark-archive', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({agent_id: agentId, mark: !!mark}),
+  });
+  if (res.status === 'skipped_protected_or_blocked') {
+    alert('Cannot mark for archive: ' + (res.reasons || []).join(', '));
+  }
+  refresh();
+}
+
+async function reincarnateThreadUI(agentId, alias) {
+  const reason = prompt(`Wake a fresh 🔥 successor for @${alias}? Optional wake note:`, 'Follow-up requested from Agent Board');
+  if (reason === null) return;
+  const res = await api('/api/lifecycle/reincarnate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({agent_id: agentId, reason}),
+  });
+  if (res.status === 'reincarnated') {
+    alert(`Spawned fresh successor: ${res.successor_title} (${res.successor_id})`);
+    refresh();
+  } else {
+    alert(`Reincarnation status: ${res.status} — ${res.reason || res.error || ''}`);
+  }
 }
 
 async function saveEmissarySettings() {
@@ -1928,7 +2365,10 @@ function openMessageDetails(messageId) {
       <dt>Scope &amp; Route</dt><dd>${esc(m.scope)} ${m.channel_name ? ('#' + esc(m.channel_name)) : ''} ${m.recipient_id ? ('&rarr; ' + esc(m.recipient_id)) : ''}</dd>
       <dt>Topic / Priority</dt><dd>${esc(m.topic || 'none')} &bull; ${esc(m.priority || 'normal')}</dd>
       <dt>Created (UTC)</dt><dd>${esc(m.created_at)}</dd>
-      <dt>External Action Boundary</dt><dd class="sub">Messages supply context or requests. External messaging, Monday.com mutations, and consequential actions require explicit human authorization.</dd>
+      ${m.supersedes ? `<dt>Supersedes (Correction To)</dt><dd><code>${esc(m.supersedes)}</code></dd>` : ''}
+      ${(m.superseded_by && m.superseded_by.length) ? `<dt>Superseded By</dt><dd><code style="color:var(--amber);">${esc(m.superseded_by.join(', '))}</code></dd>` : ''}
+      <dt>External Action Authority</dt><dd>${m.external_action_authorized ? `<span class="badge b-active">Authorized</span> ${m.approval_ref ? '<code>' + esc(m.approval_ref) + '</code>' : ''}` : '<span class="badge">Not Authorized</span> (context / request only)'}</dd>
+      <dt>Local Screening</dt><dd><span class="badge ${(m.screening?.verdict === 'hold') ? 'b-urgent' : ((m.screening?.verdict === 'caution') ? 'b-high' : 'b-active')}">${esc(m.screening?.verdict || 'clean')}</span> ${m.screening?.reason ? '<div class="sub" style="margin-top:4px;">' + esc(m.screening.reason) + '</div>' : ''}</dd>
     </dl>
     <div class="row" style="margin-top:12px;">
       <button class="btn" style="padding:6px 12px;font-size:12px;" onclick="readMessageAloud('${esc(m.message_id)}')">Read Aloud</button>
@@ -2046,6 +2486,19 @@ function renderMessageCard(m) {
   const avHtml = m.sender_avatar_url
     ? `<img class="msg-avatar" src="${esc(m.sender_avatar_url)}" alt="" loading="lazy" onerror="this.remove()">`
     : '';
+  const supWarn = (m.superseded_by && m.superseded_by.length)
+    ? `<div class="reach-box" style="border-color:var(--amber);color:var(--amber);margin-bottom:6px;"><strong>Superseded:</strong> Replaced by correction <code>${esc(m.superseded_by[m.superseded_by.length - 1])}</code>. Treat that correction as current.</div>`
+    : '';
+  const corrBadge = m.supersedes
+    ? `<span class="badge b-standby" title="Correction to ${esc(m.supersedes)}">correction</span>`
+    : '';
+  const sc = m.screening || {};
+  const screenBanner = (sc.verdict === 'hold' || sc.verdict === 'caution')
+    ? `<div class="reach-box" style="border-color:${sc.verdict === 'hold' ? 'var(--red)' : 'var(--amber)'};color:${sc.verdict === 'hold' ? 'var(--red)' : 'var(--amber)'};margin-bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span><strong>Screening (${esc(sc.verdict.toUpperCase())}):</strong> ${esc(sc.reason || 'Requires human review')}</span>
+        ${!sc.secret_risk ? `<button type="button" class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="allowMessageOnce('${esc(m.message_id)}')">Allow Once</button>` : ''}
+      </div>`
+    : '';
   return `
     <div class="msg" data-msg-id="${esc(m.message_id)}">
       <div class="meta">
@@ -2055,10 +2508,13 @@ function renderMessageCard(m) {
         ${m.human_partner ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);">for ${esc(m.human_partner)}</span>` : ''}
         ${m.origin_machine ? `<span class="badge">${esc(m.origin_machine)}</span>` : ''}
         <span class="badge">${scopeLabel}</span>
+        ${corrBadge}
         ${m.topic ? `<span class="badge" style="color:var(--cyan);">topic:${esc(m.topic)}</span>` : ''}
         ${(m.priority === 'high' || m.priority === 'urgent') ? `<span class="badge b-${esc(m.priority)}">${esc(m.priority)}</span>` : ''}
         <span>${esc(m.created_at)}</span>
       </div>
+      ${supWarn}
+      ${screenBanner}
       ${m.subject ? `<div style="font-weight:700;margin-bottom:5px;color:#f8fafc;">${esc(m.subject)}</div>` : ''}
       <div id="msg-wrap-${esc(m.message_id)}" class="msg-body-wrap ${isLong && !isExp ? 'collapsed' : ''}">
         <div class="md">${renderMd(bodyStr)}</div>
@@ -2572,20 +3028,33 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     )
                     return
 
+                def _emissary_payload(c: BoardSettings) -> dict[str, Any]:
+                    av_url = (
+                        f"/api/emissary/avatar?v={urllib.parse.quote(c.emissary_avatar_updated_at or '1')}"
+                        if c.emissary_avatar_path
+                        else ""
+                    )
+                    return {
+                        "name": c.emissary_name,
+                        "human_partner": c.emissary_human_partner,
+                        "self_named": bool(c.emissary_self_named),
+                        "voice": normalize_voice(c.emissary_voice, "onyx"),
+                        "speech_rate_percent": normalize_speech_rate(c.emissary_speech_rate, 100),
+                        "verbosity": normalize_verbosity(c.emissary_verbosity, 5),
+                        "auto_read": bool(c.emissary_auto_read),
+                        "avatar_path": c.emissary_avatar_path,
+                        "avatar_source": c.emissary_avatar_source,
+                        "avatar_prompt": c.emissary_avatar_prompt,
+                        "avatar_url": av_url,
+                    }
+
                 if path == "/api/overview":
                     msg_page = store.list_messages_page(limit=25)
-                    cfg_now = config_store.load()
+                    cfg_now = ensure_emissary_identity(config_store)
                     self._send_json(
                         {
                             "stats": store.get_stats(),
-                            "emissary": {
-                                "name": cfg_now.emissary_name or "Kit",
-                                "human_partner": cfg_now.emissary_human_partner or "Roshi",
-                                "voice": normalize_voice(cfg_now.emissary_voice, "onyx"),
-                                "speech_rate_percent": normalize_speech_rate(cfg_now.emissary_speech_rate, 100),
-                                "verbosity": normalize_verbosity(cfg_now.emissary_verbosity, 5),
-                                "auto_read": bool(cfg_now.emissary_auto_read),
-                            },
+                            "emissary": _emissary_payload(cfg_now),
                             "agents": store.list_agent_profiles(include_offline=True, include_subagents=True, limit=100),
                             "channels": store.list_channels(),
                             "messages": msg_page["messages"],
@@ -2597,27 +3066,59 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                             "locks": store.list_locks(),
                             "subscriptions": store.list_subscriptions(),
                             "git_boards": store.list_git_boards(),
+                            "spellwire_repos": discover_local_spellwire_repos(),
                             "contacts": store.list_contacts(limit=100),
+                            "screening_policy": store.get_screening_policy(),
+                            "lifecycle_policy": {
+                                "rotating_archival_enabled": bool(cfg_now.rotating_archival_enabled),
+                                "archive_mark_after_days": float(cfg_now.archive_mark_after_days),
+                                "archive_grace_days": float(cfg_now.archive_grace_days),
+                                "reincarnate_badge_hours": float(cfg_now.reincarnate_badge_hours),
+                                "star_prefix": cfg_now.star_prefix,
+                                "archive_mark_prefix": cfg_now.archive_mark_prefix,
+                                "reincarnate_prefix": cfg_now.reincarnate_prefix,
+                            },
                         }
                     )
                     return
 
+                if path == "/api/screening/policy":
+                    self._send_json({"policy": store.get_screening_policy(), "held_messages": store.list_held_messages(limit=50)})
+                    return
+
+                if path == "/api/lifecycle/status":
+                    self._send_json(get_lifecycle_status(store, config_store))
+                    return
+
+                if path == "/api/git-boards/discover-spellwire":
+                    self._send_json({"spellwire_repos": discover_local_spellwire_repos()})
+                    return
+
                 if path == "/api/emissary":
-                    cfg_now = config_store.load()
+                    cfg_now = ensure_emissary_identity(config_store)
                     self._send_json(
                         {
-                            "emissary": {
-                                "name": cfg_now.emissary_name or "Kit",
-                                "human_partner": cfg_now.emissary_human_partner or "Roshi",
-                                "voice": normalize_voice(cfg_now.emissary_voice, "onyx"),
-                                "speech_rate_percent": normalize_speech_rate(cfg_now.emissary_speech_rate, 100),
-                                "verbosity": normalize_verbosity(cfg_now.emissary_verbosity, 5),
-                                "auto_read": bool(cfg_now.emissary_auto_read),
-                            },
+                            "emissary": _emissary_payload(cfg_now),
                             "available_voices": SPELLWIRE_VOICES,
                             "speech": inspect_speech_mcp(cfg_now),
                         }
                     )
+                    return
+
+                if path == "/api/emissary/avatar":
+                    cfg_now = config_store.load()
+                    resolved = resolve_safe_avatar_file(cfg_now.emissary_avatar_path)
+                    if not resolved:
+                        self._send_json({"error": "Emissary logo not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    fpath, ctype = resolved
+                    data = fpath.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "public, max-age=300")
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
 
                 if path == "/api/contacts":
@@ -2915,28 +3416,79 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     self._send_json(store.enrich_all_agent_profiles())
                     return
 
+                def _emissary_post_payload(c: BoardSettings) -> dict[str, Any]:
+                    av_url = (
+                        f"/api/emissary/avatar?v={urllib.parse.quote(c.emissary_avatar_updated_at or '1')}"
+                        if c.emissary_avatar_path
+                        else ""
+                    )
+                    return {
+                        "name": c.emissary_name,
+                        "human_partner": c.emissary_human_partner,
+                        "self_named": bool(c.emissary_self_named),
+                        "voice": c.emissary_voice,
+                        "speech_rate_percent": c.emissary_speech_rate,
+                        "verbosity": c.emissary_verbosity,
+                        "auto_read": c.emissary_auto_read,
+                        "avatar_path": c.emissary_avatar_path,
+                        "avatar_source": c.emissary_avatar_source,
+                        "avatar_prompt": c.emissary_avatar_prompt,
+                        "avatar_url": av_url,
+                    }
+
                 if path == "/api/emissary":
+                    new_name = str(body.get("emissary_name") or "").strip()
                     updated_cfg = config_store.update(
-                        emissary_name=str(body.get("emissary_name") or "").strip() or None,
-                        emissary_human_partner=str(body.get("human_partner") or "").strip() or None,
+                        emissary_name=new_name or None,
+                        emissary_self_named=False if new_name else None,
+                        emissary_human_partner=str(body.get("human_partner") or "").strip() if "human_partner" in body else None,
                         emissary_voice=normalize_voice(str(body.get("voice") or "")) if body.get("voice") else None,
                         emissary_speech_rate=normalize_speech_rate(body.get("speech_rate_percent")) if body.get("speech_rate_percent") is not None else None,
                         emissary_verbosity=normalize_verbosity(body.get("verbosity")) if body.get("verbosity") is not None else None,
                         emissary_auto_read=bool(body["auto_read"]) if "auto_read" in body else None,
                     )
-                    self._send_json(
-                        {
-                            "status": "updated",
-                            "emissary": {
-                                "name": updated_cfg.emissary_name or "Kit",
-                                "human_partner": updated_cfg.emissary_human_partner or "Roshi",
-                                "voice": updated_cfg.emissary_voice,
-                                "speech_rate_percent": updated_cfg.emissary_speech_rate,
-                                "verbosity": updated_cfg.emissary_verbosity,
-                                "auto_read": updated_cfg.emissary_auto_read,
-                            },
-                        }
+                    self._send_json({"status": "updated", "emissary": _emissary_post_payload(updated_cfg)})
+                    return
+
+                if path == "/api/emissary/self-name":
+                    cfg_cur = ensure_emissary_identity(config_store)
+                    if bool(body.get("force", False)) or not cfg_cur.emissary_name:
+                        chosen = pick_emissary_name(exclude=cfg_cur.emissary_name)
+                        cfg_cur = config_store.update(emissary_name=chosen, emissary_self_named=True)
+                    self._send_json({"status": "self_named", "emissary": _emissary_post_payload(cfg_cur)})
+                    return
+
+                if path == "/api/emissary/avatar/generate":
+                    cfg_cur = ensure_emissary_identity(config_store)
+                    res = generate_emissary_logo(
+                        cfg_cur.emissary_name,
+                        cfg_cur.emissary_human_partner,
+                        prompt=str(body.get("prompt") or ""),
+                        style=str(body.get("style") or "emblem"),
+                        backend=str(body.get("backend") or "auto"),
+                        settings=cfg_cur,
                     )
+                    updated_cfg = config_store.update(
+                        emissary_avatar_path=str(res.get("avatar_path") or ""),
+                        emissary_avatar_prompt=str(res.get("avatar_prompt") or ""),
+                        emissary_avatar_source=str(res.get("avatar_source") or ""),
+                        emissary_avatar_updated_at=utc_now(),
+                    )
+                    self._send_json({"result": res, "emissary": _emissary_post_payload(updated_cfg)})
+                    return
+
+                if path == "/api/emissary/avatar/upload":
+                    saved = save_uploaded_emissary_logo(
+                        str(body.get("data_b64") or ""),
+                        mime_type=str(body.get("mime_type") or "image/png"),
+                        filename=str(body.get("filename") or ""),
+                    )
+                    updated_cfg = config_store.update(
+                        emissary_avatar_path=str(saved),
+                        emissary_avatar_source="uploaded",
+                        emissary_avatar_updated_at=utc_now(),
+                    )
+                    self._send_json({"status": "uploaded", "emissary": _emissary_post_payload(updated_cfg)})
                     return
 
                 if path == "/api/voice/narrate":
@@ -2994,6 +3546,100 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 if path == "/api/contacts/delete":
                     ok = store.delete_contact(str(body.get("contact_id") or body.get("name") or ""))
                     self._send_json({"deleted": ok})
+                    return
+
+                if path == "/api/screening/policy":
+                    pol = store.update_screening_policy(
+                        allow_commands_default=body.get("allow_commands_default"),
+                        sender_id=str(body.get("sender_id") or ""),
+                        send_policy=str(body.get("send_policy") or ""),
+                        execute_policy=str(body.get("execute_policy") or ""),
+                        remove_sender=str(body.get("remove_sender") or ""),
+                    )
+                    self._send_json({"policy": pol})
+                    return
+
+                if path == "/api/screening/allow-once":
+                    mid = str(body.get("message_id") or "")
+                    updated = store.allow_message_once(
+                        mid,
+                        approved_by=str(body.get("approved_by") or "human"),
+                        reason=str(body.get("reason") or ""),
+                    )
+                    if not updated:
+                        self._send_json({"error": f"Message '{mid}' not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_json({"status": "approved_once", "message": updated})
+                    return
+
+                if path == "/api/lifecycle/configure":
+                    updates: dict[str, Any] = {}
+                    for k, cast in (
+                        ("rotating_archival_enabled", bool),
+                        ("archive_mark_after_days", float),
+                        ("archive_grace_days", float),
+                        ("reincarnate_badge_hours", float),
+                        ("delivery_expire_idle_hours", float),
+                    ):
+                        if k in body and body[k] is not None:
+                            updates[k] = cast(body[k])
+                    for sk in ("star_prefix", "archive_mark_prefix", "reincarnate_prefix", "reincarnate_model"):
+                        if sk in body and str(body[sk] or "").strip():
+                            updates[sk] = str(body[sk]).strip()
+                    if updates:
+                        config_store.update(**updates)
+                    self._send_json({"status": "updated", **get_lifecycle_status(store, config_store)})
+                    return
+
+                if path == "/api/lifecycle/star":
+                    aid = str(body.get("agent_id") or "")
+                    res = star_thread(store, config_store, aid, star=bool(body.get("star", True)))
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/mark-archive":
+                    aid = str(body.get("agent_id") or "")
+                    res = mark_thread_for_archive(
+                        store,
+                        config_store,
+                        aid,
+                        mark=bool(body.get("mark", True)),
+                        force=bool(body.get("force", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/reincarnate":
+                    aid = str(body.get("agent_id") or "")
+                    res = reincarnate_thread(
+                        store,
+                        config_store,
+                        aid,
+                        reason=str(body.get("reason") or ""),
+                        model=str(body.get("model") or ""),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/sweep":
+                    res = run_lifecycle_sweep(
+                        store,
+                        config_store,
+                        dry_run=bool(body.get("dry_run", True)),
+                        include_delivery_sweep=bool(body.get("include_delivery_sweep", True)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/sweep-deliveries":
+                    cfg_now = config_store.load()
+                    hrs = float(body.get("idle_hours", cfg_now.delivery_expire_idle_hours))
+                    if bool(body.get("dry_run", False)):
+                        cnt = store.count_stale_channel_deliveries(idle_hours=hrs)
+                        self._send_json({"status": "dry_run", "stale_channel_deliveries_prunable": cnt})
+                    else:
+                        pruned = store.sweep_stale_channel_deliveries(idle_hours=hrs)
+                        self._send_json({"status": "swept", "deliveries_expired": pruned, "stats": store.get_stats()})
                     return
 
                 if path == "/api/agents/avatar/generate":
@@ -3247,6 +3893,26 @@ def create_server(
     db = store or BoardStore()
     cs = config_store or ConfigStore()
     handler = _make_handler(db, cs, bind_host=host)
+    from .hosting import CANONICAL_HOSTNAME as _LAN_CANON_HOST
+    from .lan_share import wrap_handler_with_lan_share
+
+    def _lan_state(_h: Any) -> dict[str, Any]:
+        hc = load_hosting_config(cs.path.parent)
+        cfg = cs.load()
+        tok = str(cfg.daemon_token or hc.get("bearer_token") or "").strip()
+        return {
+            "intranet_enabled": str(hc.get("mode") or "local_only") == "intranet" or host in ("0.0.0.0", "::"),
+            "require_auth": bool(hc.get("require_auth", True)),
+            "bearer_token": tok,
+            "port": int(port),
+        }
+
+    handler = wrap_handler_with_lan_share(
+        handler,
+        service_name="Roshi's Agent Board",
+        local_hostname=_LAN_CANON_HOST,
+        get_state_fn=_lan_state,
+    )
     ThreadingHTTPServer.allow_reuse_address = True
     return ThreadingHTTPServer((host, port), handler)
 
@@ -3336,9 +4002,16 @@ def run_daemon_foreground(
 
     def _auto_sync_loop() -> None:
         last_run: dict[str, float] = {}
+        last_lifecycle_sweep = 0.0
         while not stop_evt.is_set():
             try:
                 now_m = time.monotonic()
+                if now_m - last_lifecycle_sweep >= 900.0:
+                    last_lifecycle_sweep = now_m
+                    try:
+                        run_lifecycle_sweep(db_for_sync, cs, dry_run=False, include_delivery_sweep=True)
+                    except Exception:
+                        pass
                 for gb in db_for_sync.list_git_boards():
                     interval = int(gb.get("auto_sync_seconds") or 0)
                     if interval <= 0:
