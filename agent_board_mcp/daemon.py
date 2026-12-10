@@ -59,10 +59,16 @@ from .hosting import (
     verify_bearer_header,
 )
 from .lifecycle import (
+    detect_interrupted_threads,
     get_lifecycle_status,
+    incarnate_worker,
     mark_thread_for_archive,
+    recover_interrupted_threads,
     reincarnate_thread,
     run_lifecycle_sweep,
+    search_board_fuzzy,
+    search_threads_for_reincarnation,
+    should_auto_wake_dm,
     star_thread,
 )
 from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
@@ -1035,7 +1041,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       <button class="btn-ghost" onclick="closeLifecycleModal()">Close</button>
     </div>
     <div class="sub" style="margin-bottom:10px;">
-      Rotating archival is <strong>OFF by default</strong> and syncs sidebar titles/archival for <strong>Antigravity threads only</strong> (no surprises on Codex, Claude Code, or Hermes). Never touches ⭐ starred, pinned, automations/daemons, active/standby, blocked/open-task, active-lock, unacked-DM, or unread-completion (blue-dot) threads.
+      Rotating archival is <strong>OFF by default</strong> and syncs sidebar titles/archival for <strong>Antigravity threads only</strong> (no surprises on Codex, Claude Code, or Hermes). Never touches ★ starred, pinned, automations/daemons, active/standby, blocked/open-task, active-lock, unacked-DM, or unread-completion (blue-dot) threads.
     </div>
     <label class="lc-toggle-card" id="lc-toggle-card">
       <span style="display:flex;align-items:center;gap:10px;color:var(--text);font-size:12.5px;">
@@ -1044,6 +1050,30 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       </span>
       <span class="pill" id="lc-modal-pill">OFF</span>
     </label>
+    <label class="lc-toggle-card" id="lc-recovery-card" style="margin-top:0;">
+      <span style="display:flex;align-items:center;gap:10px;color:var(--text);font-size:12.5px;">
+        <input id="lc-auto-recover" type="checkbox" style="width:auto;margin:0;accent-color:#34d399;" onchange="$('#lc-recovery-card')?.classList.toggle('is-on', this.checked); if($('#lc-recovery-pill')){$('#lc-recovery-pill').textContent=this.checked?'ACTIVE':'OFF'; $('#lc-recovery-pill').className=this.checked?'pill ok':'pill';}">
+        <span><strong>Auto-Restart Interrupted Tasks</strong> <span class="sub">(recover crashed/restarted Antigravity tasks silent &ge;15m; max 2 attempts)</span></span>
+      </span>
+      <span class="pill" id="lc-recovery-pill">OFF</span>
+    </label>
+    <div class="row">
+      <div style="flex:1">
+        <label class="sub">Auto-Wake Sleeping Threads on Direct DM</label>
+        <select id="lc-auto-wake">
+          <option value="all_dm">All Direct DMs (ephemeral 🔥 clone, never #channels)</option>
+          <option value="urgent_only">High / Urgent Direct DMs Only</option>
+          <option value="off">Off (Manual / Explicit Only)</option>
+        </select>
+      </div>
+      <div style="flex:1">
+        <label class="sub">Ephemeral 🔥 Auto-Clone After 3h</label>
+        <select id="lc-clone-cleanup">
+          <option value="delete">Self-delete clone (unless starred or human interacted)</option>
+          <option value="archive">Archive clone (keep in Antigravity archive)</option>
+        </select>
+      </div>
+    </div>
     <div class="row">
       <div style="flex:1">
         <label class="sub">Mark 💀 after inactivity (days)</label>
@@ -1072,11 +1102,37 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
         <input id="lc-phoenix-prefix" value="🔥">
       </div>
       <div style="flex:1">
+        <label class="sub">Worker Prefix</label>
+        <input id="lc-worker-prefix" value="🤖">
+      </div>
+      <div style="flex:1">
+        <label class="sub">🤖 Idle Delete (min)</label>
+        <input id="lc-worker-min" type="number" min="1" step="5" value="30">
+      </div>
+      <div style="flex:1">
         <label class="sub">Expire Idle #ch (hrs)</label>
         <input id="lc-deliv-hours" type="number" min="0" step="0.5" value="2">
       </div>
     </div>
     <div id="lc-status-box" class="reach-box" style="margin:10px 0;">Loading lifecycle status...</div>
+    <div style="border-top:1px solid var(--border);padding-top:10px;margin:10px 0;">
+      <label class="sub" style="color:var(--gold);font-weight:600;">🔥 Fuzzy Recall &amp; Reincarnate (Full Board Threads, Saved 🤖 Digests &amp; Archived Chats)</label>
+      <div class="row" style="margin-top:6px;">
+        <input id="lc-reinc-query" placeholder="e.g. chihuahua or blueberry" style="flex:1;margin:0;" onkeydown="if(event.key==='Enter'){event.preventDefault();searchReincarnateUI();}">
+        <button type="button" class="btn-ghost" onclick="searchReincarnateUI()">Fuzzy Search</button>
+      </div>
+      <div id="lc-reinc-results" style="margin-top:8px;max-height:220px;overflow:auto;"></div>
+    </div>
+    <div style="border-top:1px solid var(--border);padding-top:10px;margin:10px 0;">
+      <div class="row" style="justify-content:space-between;align-items:center;">
+        <label class="sub" style="color:var(--accent);font-weight:600;">⚡ Crash / Restart Interrupted Task Recovery</label>
+        <div class="row" style="gap:6px;">
+          <button type="button" class="btn-ghost" onclick="scanInterruptedTasksUI()">Scan Interrupted</button>
+          <button type="button" class="btn-ghost" onclick="recoverInterruptedTasksUI()">Recover All Antigravity</button>
+        </div>
+      </div>
+      <div id="lc-interrupted-results" style="margin-top:8px;max-height:160px;overflow:auto;"></div>
+    </div>
     <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
       <div class="row" style="flex-wrap:wrap;gap:6px;">
         <button class="btn-ghost" onclick="pruneStaleDeliveries()">Prune Stale #general Deliveries</button>
@@ -2117,7 +2173,18 @@ async function refreshLifecycleStatusUI() {
     if ($('#lc-star-prefix')) $('#lc-star-prefix').value = p.star_prefix || '★';
     if ($('#lc-skull-prefix')) $('#lc-skull-prefix').value = p.archive_mark_prefix || '💀';
     if ($('#lc-phoenix-prefix')) $('#lc-phoenix-prefix').value = p.reincarnate_prefix || '🔥';
+    if ($('#lc-worker-prefix')) $('#lc-worker-prefix').value = p.worker_prefix || '🤖';
+    if ($('#lc-worker-min')) $('#lc-worker-min').value = p.worker_idle_delete_minutes ?? 30;
     if ($('#lc-deliv-hours')) $('#lc-deliv-hours').value = p.delivery_expire_idle_hours ?? 2;
+    if ($('#lc-auto-wake')) $('#lc-auto-wake').value = p.auto_wake_on_dm || 'all_dm';
+    if ($('#lc-clone-cleanup')) $('#lc-clone-cleanup').value = p.auto_reincarnate_cleanup || 'delete';
+    const autoRec = !!p.auto_restart_interrupted;
+    if ($('#lc-auto-recover')) $('#lc-auto-recover').checked = autoRec;
+    if ($('#lc-recovery-card')) $('#lc-recovery-card').classList.toggle('is-on', autoRec);
+    if ($('#lc-recovery-pill')) {
+      $('#lc-recovery-pill').textContent = autoRec ? 'ACTIVE' : 'OFF';
+      $('#lc-recovery-pill').className = autoRec ? 'pill ok' : 'pill';
+    }
     if ($('#lc-status-box')) {
       $('#lc-status-box').innerHTML = `
         <strong>Counts:</strong> ⭐ ${esc(c.starred || 0)} starred &bull; 💀 ${esc(c.marked_archive || 0)} marked &bull; 🔥 ${esc(c.reincarnated_active_badge || 0)} reincarnated &bull; ${esc(c.archived || 0)} archived &bull; ● ${esc(c.awaiting_human_review || 0)} awaiting review<br>
@@ -2148,6 +2215,11 @@ async function saveLifecycleSettings() {
     star_prefix: ($('#lc-star-prefix')?.value || '★').trim(),
     archive_mark_prefix: ($('#lc-skull-prefix')?.value || '💀').trim(),
     reincarnate_prefix: ($('#lc-phoenix-prefix')?.value || '🔥').trim(),
+    worker_prefix: ($('#lc-worker-prefix')?.value || '🤖').trim(),
+    worker_idle_delete_minutes: parseFloat($('#lc-worker-min')?.value || '30') || 30,
+    auto_wake_on_dm: $('#lc-auto-wake')?.value || 'all_dm',
+    auto_reincarnate_cleanup: $('#lc-clone-cleanup')?.value || 'delete',
+    auto_restart_interrupted: !!$('#lc-auto-recover')?.checked,
     delivery_expire_idle_hours: parseFloat($('#lc-deliv-hours')?.value || '2'),
   };
   await api('/api/lifecycle/configure', {
@@ -2171,6 +2243,99 @@ async function pruneStaleDeliveries() {
   if ($('#lc-feedback')) $('#lc-feedback').textContent = `Pruned ${res.deliveries_expired || 0} stale #general deliveries`;
   await refreshLifecycleStatusUI();
   refresh();
+}
+
+async function scanInterruptedTasksUI() {
+  const box = $('#lc-interrupted-results');
+  if (!box) return;
+  box.innerHTML = '<div class="sub">Scanning for threads/tasks interrupted by crash or server restart...</div>';
+  try {
+    const res = await api('/api/lifecycle/interrupted');
+    const items = res.candidates || [];
+    if (!items.length) {
+      box.innerHTML = '<div class="sub" style="color:var(--green);">No interrupted or zombie tasks detected.</div>';
+      return;
+    }
+    box.innerHTML = items.map(c => `
+      <div class="item" style="padding:7px 9px;margin-bottom:6px;">
+        <div class="meta" style="margin-bottom:3px;">
+          <strong>${esc(c.title)}</strong>
+          <span class="badge b-${esc(c.client_type)}">${esc(c.client_type)}</span>
+          <span class="badge b-high">${esc((c.signals || []).join(', '))}</span>
+          <span class="sub">silent ${esc(c.silent_minutes)}m</span>
+          ${c.can_auto_recover ? `<button class="btn-ghost" style="margin-left:auto;padding:2px 8px;font-size:11px;" onclick="recoverInterruptedTasksUI('${esc(c.agent_id)}')">⚡ Recover</button>` : '<span class="sub" style="margin-left:auto;">manual resume</span>'}
+        </div>
+        <div class="sub">${esc(c.current_task || '')}${(c.in_progress_tasks || []).length ? ' &bull; Tasks: ' + c.in_progress_tasks.map(t => esc(t.title)).join(', ') : ''}</div>
+      </div>
+    `).join('');
+  } catch (err) {
+    box.innerHTML = `<div class="sub" style="color:var(--red);">Scan error: ${esc(err.message)}</div>`;
+  }
+}
+
+async function recoverInterruptedTasksUI(singleAgentId) {
+  const box = $('#lc-interrupted-results');
+  const payload = { dry_run: false };
+  if (singleAgentId) payload.agent_ids = [singleAgentId];
+  const res = await api('/api/lifecycle/interrupted', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  if ($('#lc-feedback')) {
+    $('#lc-feedback').textContent = `Recovered ${res.recovered_count || 0} interrupted thread(s) (skipped ${res.skipped_count || 0}).`;
+  }
+  await scanInterruptedTasksUI();
+  refresh();
+}
+
+async function searchReincarnateUI() {
+  const q = ($('#lc-reinc-query')?.value || '').trim();
+  const box = $('#lc-reinc-results');
+  if (!box) return;
+  if (!q) { box.innerHTML = '<div class="sub">Enter one or more keywords (supports OR and fuzzy typo matching).</div>'; return; }
+  box.innerHTML = '<div class="sub">Searching full Board threads, saved 🤖 digests &amp; Antigravity archive...</div>';
+  try {
+    const res = await api('/api/lifecycle/fuzzy-search?q=' + encodeURIComponent(q));
+    const threads = res.threads || [];
+    const digests = res.worker_digests || [];
+    const items = res.agents_and_archive || [];
+    const blocks = [];
+    if (digests.length) {
+      blocks.push(`<div class="sub" style="color:var(--gold);margin:4px 0;">Saved Worker / Clone Digests (${digests.length})</div>` + digests.map(d => `
+        <details class="item" style="padding:7px 9px;margin-bottom:6px;">
+          <summary style="cursor:pointer;"><strong>🤖 ${esc(d.metadata?.clean_title || d.resource_key)}</strong> <span class="badge">${esc(d.namespace || 'worker_archives')}</span> <span class="sub">(${esc((d.matched_terms || []).join(', '))})</span></summary>
+          <div class="md" style="margin-top:6px;font-size:12px;">${renderMd(d.content || '')}</div>
+        </details>
+      `).join(''));
+    }
+    if (threads.length) {
+      blocks.push(`<div class="sub" style="color:var(--accent);margin:4px 0;">Full Board Conversation Threads (${threads.length})</div>` + threads.map(t => `
+        <details class="item" style="padding:7px 9px;margin-bottom:6px;">
+          <summary style="cursor:pointer;"><strong>${esc(t.subject)}</strong> <span class="badge">${esc(t.message_count)} msgs</span> <span class="sub">(${esc((t.matched_terms || []).join(', '))})</span></summary>
+          <div style="margin-top:6px;display:grid;gap:4px;">
+            ${(t.messages || []).map(m => `<div class="sub"><strong>@${esc(m.sender_alias)}</strong>: ${esc(m.body || '').slice(0, 320)}</div>`).join('')}
+          </div>
+        </details>
+      `).join(''));
+    }
+    if (items.length) {
+      blocks.push(`<div class="sub" style="color:var(--green);margin:4px 0;">Threads Ready to Reincarnate (${items.length})</div>` + items.map(m => `
+        <div class="item" style="padding:7px 9px;margin-bottom:6px;">
+          <div class="meta" style="margin-bottom:3px;">
+            <strong>${esc(m.title)}</strong>
+            <span class="badge">${esc(m.source)}</span>
+            ${m.archived ? '<span class="badge b-idle">archived</span>' : `<span class="badge b-${esc(m.status)}">${esc(m.status)}</span>`}
+            ${m.can_reincarnate ? `<button class="btn-ghost" style="margin-left:auto;padding:2px 8px;font-size:11px;" onclick="reincarnateThreadUI('${esc(m.agent_id)}', '${esc(m.alias)}')">🔥 Reincarnate</button>` : ''}
+          </div>
+          <div class="sub">${esc(m.snippet || '')} <span style="opacity:0.7;">(match: ${esc((m.matched_terms || []).join(', '))})</span></div>
+        </div>
+      `).join(''));
+    }
+    box.innerHTML = blocks.length ? blocks.join('') : '<div class="sub">No matching threads, digests, or archived chats found.</div>';
+  } catch (err) {
+    box.innerHTML = `<div class="sub" style="color:var(--red);">Search error: ${esc(err.message)}</div>`;
+  }
 }
 
 async function runLifecycleSweepUI(dryRun) {
@@ -3090,6 +3255,24 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     self._send_json(get_lifecycle_status(store, config_store))
                     return
 
+                if path == "/api/lifecycle/search":
+                    q = qs.get("q", [""])[0]
+                    lim = int(qs.get("limit", ["12"])[0])
+                    matches = search_threads_for_reincarnation(store, q, limit=lim)
+                    self._send_json({"query": q, "count": len(matches), "matches": matches})
+                    return
+
+                if path == "/api/lifecycle/fuzzy-search":
+                    q = qs.get("q", [""])[0]
+                    lim = int(qs.get("limit", ["12"])[0])
+                    self._send_json(search_board_fuzzy(store, q, limit=lim))
+                    return
+
+                if path == "/api/lifecycle/interrupted":
+                    cands = detect_interrupted_threads(store, config_store)
+                    self._send_json({"count": len(cands), "recoverable_count": sum(1 for c in cands if c["can_auto_recover"]), "candidates": cands})
+                    return
+
                 if path == "/api/git-boards/discover-spellwire":
                     self._send_json({"spellwire_repos": discover_local_spellwire_repos()})
                     return
@@ -3576,14 +3759,19 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     updates: dict[str, Any] = {}
                     for k, cast in (
                         ("rotating_archival_enabled", bool),
+                        ("auto_restart_interrupted", bool),
+                        ("worker_snapshot_before_delete", bool),
                         ("archive_mark_after_days", float),
                         ("archive_grace_days", float),
                         ("reincarnate_badge_hours", float),
+                        ("worker_idle_delete_minutes", float),
+                        ("interrupted_silent_minutes", float),
+                        ("interrupted_recency_hours", float),
                         ("delivery_expire_idle_hours", float),
                     ):
                         if k in body and body[k] is not None:
                             updates[k] = cast(body[k])
-                    for sk in ("star_prefix", "archive_mark_prefix", "reincarnate_prefix", "reincarnate_model"):
+                    for sk in ("star_prefix", "archive_mark_prefix", "reincarnate_prefix", "reincarnate_model", "worker_prefix", "auto_wake_on_dm", "auto_reincarnate_cleanup"):
                         if sk in body and str(body[sk] or "").strip():
                             updates[sk] = str(body[sk]).strip()
                     if updates:
@@ -3629,6 +3817,39 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         include_delivery_sweep=bool(body.get("include_delivery_sweep", True)),
                     )
                     self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/interrupted":
+                    aids = body.get("agent_ids")
+                    res = recover_interrupted_threads(
+                        store,
+                        config_store,
+                        dry_run=bool(body.get("dry_run", True)),
+                        agent_ids=list(aids) if isinstance(aids, list) else None,
+                        model=str(body.get("model") or ""),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/incarnate-worker":
+                    res = incarnate_worker(
+                        store,
+                        config_store,
+                        title=str(body.get("title") or ""),
+                        goal=str(body.get("goal") or ""),
+                        parent_agent_id=str(body.get("parent_agent_id") or "human"),
+                        context_summary=str(body.get("context_summary") or ""),
+                        files=body.get("files") if isinstance(body.get("files"), list) else None,
+                        project_name=str(body.get("project_name") or ""),
+                        project_id=str(body.get("project_id") or ""),
+                        workspace_path=str(body.get("workspace_path") or ""),
+                        reference_agent_id=str(body.get("reference_agent_id") or ""),
+                        model=str(body.get("model") or ""),
+                        reply_channel=str(body.get("reply_channel") or ""),
+                        priority=str(body.get("priority") or "normal"),
+                        idle_delete_minutes=float(body["idle_delete_minutes"]) if body.get("idle_delete_minutes") is not None else None,
+                    )
+                    self._send_json(res, HTTPStatus.CREATED)
                     return
 
                 if path == "/api/lifecycle/sweep-deliveries":
@@ -3748,10 +3969,12 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     return
 
                 if path == "/api/messages":
+                    eff_scope = str(body.get("scope") or "dm")
+                    eff_wake = str(body.get("wake_policy") or cfg.default_wake_policy)
                     msg = store.send_message(
                         sender_id=str(body.get("sender_id") or "external"),
                         body=str(body.get("body") or ""),
-                        scope=str(body.get("scope") or "dm"),
+                        scope=eff_scope,
                         recipient_id=str(body.get("recipient_id") or ""),
                         channel_name=str(body.get("channel_name") or ""),
                         topic=str(body.get("topic") or ""),
@@ -3761,11 +3984,31 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         attachments=body.get("attachments"),
                         metadata=body.get("metadata"),
                         require_ack=bool(body.get("require_ack", False)),
-                        wake_policy=str(body.get("wake_policy") or cfg.default_wake_policy),
+                        wake_policy=eff_wake,
                         ttl_seconds=int(body.get("ttl_seconds") or 0),
                     )
                     dispatch_side_effects(cfg, msg)
-                    self._send_json({"message": msg}, HTTPStatus.CREATED)
+                    reinc_res = None
+                    if eff_scope == "dm":
+                        dels = msg.get("deliveries") or []
+                        if dels and dels[0].get("delivery_expectation") == "asleep_manual_resume" and dels[0].get("can_reincarnate"):
+                            explicit_spawn = eff_wake.strip().lower() == "spawn_successor"
+                            auto_wake = eff_wake.strip().lower() != "queue" and should_auto_wake_dm(cfg, priority=msg.get("priority", "normal"))
+                            if explicit_spawn or auto_wake:
+                                try:
+                                    reinc_res = reincarnate_thread(
+                                        store,
+                                        config_store,
+                                        dels[0]["agent_id"],
+                                        dm_message=msg,
+                                        origin="manual" if explicit_spawn else "auto_dm",
+                                    )
+                                except Exception as exc:
+                                    reinc_res = {"status": "error", "error": str(exc)}
+                    out_payload: dict[str, Any] = {"message": msg}
+                    if reinc_res is not None:
+                        out_payload["reincarnation"] = reinc_res
+                    self._send_json(out_payload, HTTPStatus.CREATED)
                     return
 
                 if path == "/api/messages/ack":
@@ -3914,7 +4157,10 @@ def create_server(
         get_state_fn=_lan_state,
     )
     ThreadingHTTPServer.allow_reuse_address = True
-    return ThreadingHTTPServer((host, port), handler)
+    from .lan_share import bind_http_server_with_fallback
+
+    srv, _actual_port, _fell_back = bind_http_server_with_fallback(ThreadingHTTPServer, host, port, handler)
+    return srv
 
 
 def _branded_daemon_launch(host: str, port: int) -> tuple[Path, dict[str, str], dict[str, str]]:
