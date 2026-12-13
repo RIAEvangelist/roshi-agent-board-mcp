@@ -1982,12 +1982,14 @@ function renderOverview(data) {
         <strong>${esc(gb.board_name)}</strong>
         <span class="badge">${esc(gb.visibility)}</span>
         <span class="badge">branch: ${esc(gb.branch)}</span>
+        ${gb.agent_export_mode && gb.agent_export_mode !== 'all' ? `<span class="badge b-standby">agents: ${esc(gb.agent_export_mode)}</span>` : ''}
+        ${gb.include_tasks === false ? `<span class="badge">tasks: off</span>` : ''}
         ${gb.auto_sync_seconds ? `<span class="badge b-active">auto ${esc(gb.auto_sync_seconds)}s</span>` : '<span class="badge">manual</span>'}
         <button class="btn-ghost" style="margin-left:auto;" onclick="syncBoard('${esc(gb.board_name)}')">Sync Now</button>
       </div>
       <div class="sub">Path: <code>${esc(gb.repo_path)}</code></div>
       ${gb.remote_url ? `<div class="sub">Remote: <code>${esc(gb.remote_url)}</code></div>` : ''}
-      <div class="sub">Channels: <code>${esc((gb.channels || []).join(', ') || 'explicit only')}</code> &bull; Last commit: <code>${esc((gb.last_commit || 'none').slice(0, 10))}</code> &bull; Synced: ${esc(gb.last_sync_at || 'never')}</div>
+      <div class="sub">Channels: <code>${esc((gb.channels || []).join(', ') || 'explicit only')}</code>${(gb.resource_namespaces && gb.resource_namespaces.length) ? ` &bull; Knowledge: <code>${esc(gb.resource_namespaces.join(', '))}</code>` : ''} &bull; Last commit: <code>${esc((gb.last_commit || 'none').slice(0, 10))}</code> &bull; Synced: ${esc(gb.last_sync_at || 'never')}</div>
       ${gb.last_error ? `<div class="sub" style="color:var(--red);">Error: ${esc(gb.last_error)}</div>` : ''}
     </div>
   `).join('') : '<div class="empty">No Git sync boards connected yet. Connect a private Git repo to sync across machines or your whole team with full Git auditability.</div>';
@@ -4181,6 +4183,11 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         channels=body.get("channels"),
                         auto_sync_seconds=int(body.get("auto_sync_seconds") or 0),
                         push_on_send=bool(body.get("push_on_send", False)),
+                        agent_export_mode=str(body.get("agent_export_mode") or "all"),
+                        resource_namespaces=body.get("resource_namespaces"),
+                        include_tasks=bool(body.get("include_tasks", True)),
+                        git_author_name=str(body.get("git_author_name") or ""),
+                        git_author_email=str(body.get("git_author_email") or ""),
                     )
                     self._send_json(res, HTTPStatus.CREATED)
                     return

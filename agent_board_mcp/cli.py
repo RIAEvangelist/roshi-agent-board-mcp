@@ -151,6 +151,11 @@ def main(argv: list[str] | None = None) -> int:
     p_gadd.add_argument("--channels", default="general", help="Comma-separated bound channels (or '*' for all)")
     p_gadd.add_argument("--auto-sync", type=int, default=0, help="Background auto-sync interval in seconds (0=manual)")
     p_gadd.add_argument("--push-on-send", action="store_true")
+    p_gadd.add_argument("--agent-export-mode", default="all", choices=["all", "emissary_only", "opted_in", "none"], help="Privacy control for exported local agents")
+    p_gadd.add_argument("--resource-namespaces", default="", help="Comma-separated knowledge/learn resource namespaces to sync")
+    p_gadd.add_argument("--no-tasks", action="store_true", help="Exclude tasks from Git board sync")
+    p_gadd.add_argument("--author-name", default="", help="Optional per-board git commit author name")
+    p_gadd.add_argument("--author-email", default="", help="Optional per-board git commit author email")
 
     p_gsync = sub.add_parser("git-sync", help="Sync one or all connected Git boards (plain pull + non-force push)")
     p_gsync.add_argument("--name", default="", help="Board name (omit to sync all)")
@@ -403,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "git-add":
         ch_list = [c.strip() for c in args.channels.split(",") if c.strip()]
+        ns_list = [n.strip() for n in args.resource_namespaces.split(",") if n.strip()] if args.resource_namespaces else None
         _print_json(
             add_git_board(
                 store,
@@ -414,6 +420,11 @@ def main(argv: list[str] | None = None) -> int:
                 channels=ch_list,
                 auto_sync_seconds=args.auto_sync,
                 push_on_send=args.push_on_send,
+                agent_export_mode=args.agent_export_mode,
+                resource_namespaces=ns_list,
+                include_tasks=not args.no_tasks,
+                git_author_name=args.author_name,
+                git_author_email=args.author_email,
             )
         )
         return 0

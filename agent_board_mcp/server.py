@@ -1493,6 +1493,11 @@ def manage_git_sync(
     channels: list[str] | None = None,
     auto_sync_seconds: int = 0,
     push_on_send: bool = False,
+    agent_export_mode: str = "all",
+    resource_namespaces: list[str] | None = None,
+    include_tasks: bool = True,
+    git_author_name: str = "",
+    git_author_email: str = "",
 ) -> dict[str, Any]:
     act = (action or "list").strip().lower()
     if act == "add":
@@ -1506,6 +1511,11 @@ def manage_git_sync(
             channels=channels,
             auto_sync_seconds=auto_sync_seconds,
             push_on_send=push_on_send,
+            agent_export_mode=agent_export_mode,
+            resource_namespaces=resource_namespaces,
+            include_tasks=include_tasks,
+            git_author_name=git_author_name,
+            git_author_email=git_author_email,
         )
     if act in ("sync", "pull", "push"):
         direction = "both" if act == "sync" else act

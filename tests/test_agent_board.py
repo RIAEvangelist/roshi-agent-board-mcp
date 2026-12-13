@@ -1489,6 +1489,96 @@ class AgentBoardTests(unittest.TestCase):
             self.assertIn("ag-no-work", cl["stale_active_reconciled"])
             self.assertEqual(self.store.get_agent("ag-no-work")["status"], "idle")
 
+    def test_git_sync_privacy_emissary_only_and_knowledge_namespaces(self) -> None:
+        # Configure a synthetic Main Emissary so emissary_only mode exports ONLY that profile
+        self.cfg_store.update(emissary_name="Lumen", emissary_human_partner="Alex")
+
+        # Seed a private local thread, an unrelated #general message, an unrelated shared resource, and a task
+        self.store.register_agent(
+            "private-local-thread",
+            alias="private-local",
+            client_type="antigravity",
+            project_name="PersonalTaxes",
+            summary="Private local thread that must never leak to team git board",
+            status="active",
+        )
+        self.store.create_channel("team-learnings", description="Shared /learn tips", created_by="private-local")
+        self.store.send_message(
+            sender_id="private-local-thread",
+            scope="channel",
+            channel_name="general",
+            body="Private local chatter on #general",
+        )
+        self.store.send_message(
+            sender_id="private-local-thread",
+            scope="channel",
+            channel_name="team-learnings",
+            topic="learn.git",
+            subject="Avoid force push on shared boards",
+            body="Use plain pull + non-force push for append-only JSON boards.",
+        )
+        self.store.create_task(
+            title="Local-only task",
+            created_by="private-local-thread",
+            channel_name="team-learnings",
+            notify=False,
+        )
+        self.store.post_resource(
+            "learn:git-safety",
+            "Always keep one JSON file per message for conflict-free sync.",
+            namespace="team-learn",
+            title="Git Board Safety",
+            tags=["learn", "git"],
+            author_agent_id="private-local-thread",
+        )
+        self.store.post_resource(
+            "local:scratch-note",
+            "Unrelated local note in shared namespace",
+            namespace="shared",
+            title="Local Scratch",
+            author_agent_id="private-local-thread",
+        )
+
+        repo_dir = self.tmp_dir / "team-knowledge-board"
+        add_git_board(
+            self.store,
+            board_name="team-board",
+            repo_path=str(repo_dir),
+            channels=["team-learnings"],
+            agent_export_mode="emissary_only",
+            resource_namespaces=["team-learn"],
+            include_tasks=False,
+            git_author_name="Alex Bot",
+            git_author_email="alex@example.com",
+        )
+
+        res1 = sync_git_board(self.store, "team-board", direction="push")
+        self.assertEqual(res1["status"], "synced")
+        self.assertTrue(res1["committed"])
+        self.assertEqual(res1["pushed"]["agents"], 1)
+        self.assertEqual(res1["pushed"]["messages"], 1)
+        self.assertEqual(res1["pushed"]["resources"], 1)
+        self.assertEqual(res1["pushed"]["tasks"], 0)
+
+        # Verify zero private local thread leakage and only the configured knowledge namespace exported
+        agent_files = list((repo_dir / "board" / "agents").glob("*.json"))
+        self.assertEqual(len(agent_files), 1)
+        agent_payload = json.loads(agent_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(agent_payload["alias"], "lumen")
+        self.assertEqual(agent_payload["human_partner"], "Alex")
+        self.assertNotIn("PersonalTaxes", json.dumps(agent_payload))
+
+        res_files = [p.name for p in (repo_dir / "board" / "resources").glob("*.json")]
+        self.assertEqual(len(res_files), 1)
+        self.assertIn("learn_git-safety.json", res_files[0])
+        self.assertEqual(list((repo_dir / "board" / "tasks").glob("*.json")), [])
+
+        # Second idle sync MUST NOT create spurious commits from changing last_seen_at
+        res2 = sync_git_board(self.store, "team-board", direction="push")
+        self.assertEqual(res2["status"], "synced")
+        self.assertFalse(res2["committed"])
+        self.assertEqual(res2["pushed"]["agents"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

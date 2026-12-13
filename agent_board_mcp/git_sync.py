@@ -75,13 +75,19 @@ def _head_commit(repo_path: Path) -> str:
     return p.stdout.strip() if p.returncode == 0 else ""
 
 
-def _ensure_git_identity(repo_path: Path) -> None:
-    name = _run_git(repo_path, ["config", "user.name"])
-    if name.returncode != 0 or not name.stdout.strip():
-        _run_git(repo_path, ["config", "user.name", f"Roshi Agent Board ({socket.gethostname()})"])
-    email = _run_git(repo_path, ["config", "user.email"])
-    if email.returncode != 0 or not email.stdout.strip():
-        _run_git(repo_path, ["config", "user.email", "agent-board@local.invalid"])
+def _ensure_git_identity(repo_path: Path, *, author_name: str = "", author_email: str = "") -> None:
+    if author_name.strip():
+        _run_git(repo_path, ["config", "user.name", author_name.strip()])
+    else:
+        name = _run_git(repo_path, ["config", "user.name"])
+        if name.returncode != 0 or not name.stdout.strip():
+            _run_git(repo_path, ["config", "user.name", f"Roshi Agent Board ({socket.gethostname()})"])
+    if author_email.strip():
+        _run_git(repo_path, ["config", "user.email", author_email.strip()])
+    else:
+        email = _run_git(repo_path, ["config", "user.email"])
+        if email.returncode != 0 or not email.stdout.strip():
+            _run_git(repo_path, ["config", "user.email", "agent-board@local.invalid"])
 
 
 def _ensure_board_skeleton(repo_path: Path, board_name: str, visibility: str) -> None:
@@ -117,6 +123,11 @@ def add_git_board(
     channels: list[str] | None = None,
     auto_sync_seconds: int = 0,
     push_on_send: bool = False,
+    agent_export_mode: str = "all",
+    resource_namespaces: list[str] | None = None,
+    include_tasks: bool = True,
+    git_author_name: str = "",
+    git_author_email: str = "",
     init_if_missing: bool = True,
 ) -> dict[str, Any]:
     """Register (and optionally clone or initialize) a Git repository as an Agent Board sync target."""
@@ -172,7 +183,14 @@ def add_git_board(
         channels=channels if channels is not None else ["general"],
         auto_sync_seconds=auto_sync_seconds,
         push_on_send=push_on_send,
+        agent_export_mode=agent_export_mode,
+        resource_namespaces=resource_namespaces,
+        include_tasks=include_tasks,
+        git_author_name=git_author_name,
+        git_author_email=git_author_email,
     )
+    if git_author_name.strip() or git_author_email.strip():
+        _ensure_git_identity(target, author_name=git_author_name, author_email=git_author_email)
     return {"status": "connected", "board": board}
 
 
@@ -358,9 +376,16 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
     return counts
 
 
-def _export_to_repo(store: BoardStore, repo_path: Path, board: dict[str, Any]) -> dict[str, Any]:
+def _export_to_repo(
+    store: BoardStore,
+    repo_path: Path,
+    board: dict[str, Any],
+    *,
+    config_store: ConfigStore | None = None,
+) -> dict[str, Any]:
+    cs = config_store or ConfigStore(path=store.db_path.parent / "config.json")
     if is_spellwire_repo(repo_path):
-        cfg = ConfigStore().load()
+        cfg = cs.load()
         return export_spellwire_repo(
             store,
             repo_path,
@@ -391,29 +416,92 @@ def _export_to_repo(store: BoardStore, repo_path: Path, board: dict[str, Any]) -
         path.write_text(raw, encoding="utf-8")
         return True
 
-    # 1. Export local agents (omit local-only transcript_path/workspace_path for cleanliness)
+    # 1. Export local agents according to per-board privacy mode (all | emissary_only | opted_in | none)
     local_host = socket.gethostname()
-    for a in store.list_agents(include_offline=False, limit=100):
-        if a.get("machine_id") and a["machine_id"] != local_host:
-            continue
-        safe_agent = {
-            "agent_id": a["agent_id"],
-            "alias": a["alias"],
-            "display_name": a["display_name"],
-            "client_type": a["client_type"],
-            "role": a["role"],
-            "summary": a["summary"],
-            "project_name": a["project_name"],
-            "model_name": a["model_name"],
-            "capabilities": a["capabilities"],
-            "status": a["status"],
-            "human_partner": a.get("human_partner", ""),
-            "machine_id": a.get("machine_id") or local_host,
-            "last_seen_at": a["last_seen_at"],
+    agent_mode = str(board.get("agent_export_mode") or "all").strip().lower()
+
+    def _build_emissary_registry_entry() -> dict[str, Any] | None:
+        cfg = cs.load()
+        em_name = (cfg.emissary_name or "").strip()
+        if not em_name:
+            return None
+        partner = (cfg.emissary_human_partner or "").strip()
+        alias_slug = _safe_slug(em_name).lower()
+        host_slug = _safe_slug(local_host).lower()
+        return {
+            "agent_id": f"emissary-{host_slug}-{alias_slug}",
+            "alias": alias_slug,
+            "display_name": f"{em_name} ({partner}'s Emissary)" if partner else em_name,
+            "client_type": "emissary",
+            "role": "Primary Team Emissary & Knowledge Bridge",
+            "summary": "Synced primary emissary profile (private local threads excluded).",
+            "project_name": board_name,
+            "model_name": "",
+            "capabilities": ["agent-board", "knowledge-sharing", "learn-sync", "git-federation"],
+            "status": "active",
+            "human_partner": partner,
+            "machine_id": local_host,
+            "last_seen_at": utc_now(),
         }
-        fname = f"{_safe_slug(safe_agent['machine_id'])}--{_safe_slug(a['agent_id'])}.json"
-        if _write_json(board_dir / "agents" / fname, safe_agent, immutable=False):
-            exported["agents"] += 1
+
+    def _agent_is_opted_in(agent_row: dict[str, Any]) -> bool:
+        meta = agent_row.get("metadata") or {}
+        if not isinstance(meta, dict):
+            return False
+        shared = meta.get("share_to_git_boards")
+        if shared is True or shared == "*":
+            return True
+        if isinstance(shared, str):
+            return normalize_channel(shared) == board_name or shared.strip() == "*"
+        if isinstance(shared, list):
+            return any(
+                (str(x).strip() == "*" or normalize_channel(str(x)) == board_name)
+                for x in shared
+            )
+        return False
+
+    if agent_mode in ("emissary_only", "opted_in"):
+        em_entry = _build_emissary_registry_entry()
+        if em_entry:
+            fname = f"{_safe_slug(em_entry['machine_id'])}--{_safe_slug(em_entry['agent_id'])}.json"
+            em_path = board_dir / "agents" / fname
+            if em_path.exists():
+                try:
+                    prev = json.loads(em_path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict):
+                        prev_cmp = {k: v for k, v in prev.items() if k != "last_seen_at"}
+                        next_cmp = {k: v for k, v in em_entry.items() if k != "last_seen_at"}
+                        if prev_cmp == next_cmp and prev.get("last_seen_at"):
+                            em_entry["last_seen_at"] = prev["last_seen_at"]
+                except Exception:
+                    pass
+            if _write_json(em_path, em_entry, immutable=False):
+                exported["agents"] += 1
+
+    if agent_mode in ("all", "opted_in"):
+        for a in store.list_agents(include_offline=False, limit=100):
+            if a.get("machine_id") and a["machine_id"] != local_host:
+                continue
+            if agent_mode == "opted_in" and not _agent_is_opted_in(a):
+                continue
+            safe_agent = {
+                "agent_id": a["agent_id"],
+                "alias": a["alias"],
+                "display_name": a["display_name"],
+                "client_type": a["client_type"],
+                "role": a["role"],
+                "summary": a["summary"],
+                "project_name": a["project_name"],
+                "model_name": a["model_name"],
+                "capabilities": a["capabilities"],
+                "status": a["status"],
+                "human_partner": a.get("human_partner", ""),
+                "machine_id": a.get("machine_id") or local_host,
+                "last_seen_at": a["last_seen_at"],
+            }
+            fname = f"{_safe_slug(safe_agent['machine_id'])}--{_safe_slug(a['agent_id'])}.json"
+            if _write_json(board_dir / "agents" / fname, safe_agent, immutable=False):
+                exported["agents"] += 1
 
     # 2. Export bound channels
     for ch in store.list_channels():
@@ -458,15 +546,19 @@ def _export_to_repo(store: BoardStore, repo_path: Path, board: dict[str, Any]) -
         if _write_json(msg_file, record, immutable=True):
             exported["messages"] += 1
 
-    # 4. Export tasks belonging to bound channels (or all if '*')
-    for t in store.list_tasks(limit=200):
-        if "*" in channels or (t.get("channel_name") and t["channel_name"] in channels):
-            if _write_json(board_dir / "tasks" / f"{_safe_slug(t['task_id'])}.json", t, immutable=False):
-                exported["tasks"] += 1
+    # 4. Export tasks belonging to bound channels (or all if '*'), unless disabled for this board
+    if board.get("include_tasks", True):
+        for t in store.list_tasks(limit=200):
+            if "*" in channels or (t.get("channel_name") and t["channel_name"] in channels):
+                if _write_json(board_dir / "tasks" / f"{_safe_slug(t['task_id'])}.json", t, immutable=False):
+                    exported["tasks"] += 1
 
-    # 5. Export resources matching board namespace (or all if '*')
+    # 5. Export blackboard / /learn knowledge resources matching configured namespaces
+    configured_ns = [n for n in (board.get("resource_namespaces") or []) if str(n).strip()]
+    allowed_ns = set(configured_ns) | {board_name} if configured_ns else {board_name, "shared"}
+    export_all_resources = ("*" in channels) or ("*" in allowed_ns)
     for r in store.list_resources(limit=200):
-        if "*" in channels or r.get("namespace") in (board_name, "shared"):
+        if export_all_resources or r.get("namespace") in allowed_ns:
             if _write_json(board_dir / "resources" / f"{_safe_slug(r['resource_key'])}.json", r, immutable=False):
                 exported["resources"] += 1
 
@@ -478,6 +570,7 @@ def sync_git_board(
     board_name: str,
     *,
     direction: str = "both",
+    config_store: ConfigStore | None = None,
 ) -> dict[str, Any]:
     """Synchronize a connected Git board using safe plain `git pull` and non-force `git push`."""
     board = store.get_git_board(board_name)
@@ -522,13 +615,17 @@ def sync_git_board(
         is_sw = is_spellwire_repo(repo_path)
         stage_dir = "wire" if is_sw else "board"
         result["ledger_format"] = "spellwire_v3" if is_sw else "roshi_v1"
-        exp = _export_to_repo(store, repo_path, board)
+        exp = _export_to_repo(store, repo_path, board, config_store=config_store)
         result["pushed"] = exp["exported"]
         result["blocked_secrets"] = exp["blocked_secrets"]
 
         status = _run_git(repo_path, ["status", "--porcelain", "--", stage_dir])
         if status.stdout.strip():
-            _ensure_git_identity(repo_path)
+            _ensure_git_identity(
+                repo_path,
+                author_name=str(board.get("git_author_name") or ""),
+                author_email=str(board.get("git_author_email") or ""),
+            )
             _run_git(repo_path, ["add", "--", stage_dir], check=True)
             msg_count = exp["exported"]["messages"]
             summary = f"agent-board({socket.gethostname()}): sync {board['board_name']} (+{msg_count} msg)"

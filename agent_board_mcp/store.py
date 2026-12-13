@@ -301,6 +301,11 @@ CREATE TABLE IF NOT EXISTS git_boards (
     channels_json TEXT NOT NULL DEFAULT '[]',
     auto_sync_seconds INTEGER NOT NULL DEFAULT 0,
     push_on_send INTEGER NOT NULL DEFAULT 0,
+    agent_export_mode TEXT NOT NULL DEFAULT 'all',
+    resource_namespaces_json TEXT NOT NULL DEFAULT '[]',
+    include_tasks INTEGER NOT NULL DEFAULT 1,
+    git_author_name TEXT NOT NULL DEFAULT '',
+    git_author_email TEXT NOT NULL DEFAULT '',
     last_sync_at TEXT NOT NULL DEFAULT '',
     last_commit TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
@@ -518,6 +523,11 @@ class BoardStore:
             ("messages", "external_action_authorized", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "approval_ref", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "screening_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("git_boards", "agent_export_mode", "TEXT NOT NULL DEFAULT 'all'"),
+            ("git_boards", "resource_namespaces_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("git_boards", "include_tasks", "INTEGER NOT NULL DEFAULT 1"),
+            ("git_boards", "git_author_name", "TEXT NOT NULL DEFAULT ''"),
+            ("git_boards", "git_author_email", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, ddl in migrations:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -3631,6 +3641,7 @@ class BoardStore:
     # ------------------------------------------------------------------
 
     def _row_to_git_board(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "board_name": row["board_name"],
             "repo_path": row["repo_path"],
@@ -3640,6 +3651,11 @@ class BoardStore:
             "channels": _json_loads(row["channels_json"], []),
             "auto_sync_seconds": row["auto_sync_seconds"],
             "push_on_send": bool(row["push_on_send"]),
+            "agent_export_mode": row["agent_export_mode"] if "agent_export_mode" in keys else "all",
+            "resource_namespaces": _json_loads(row["resource_namespaces_json"], []) if "resource_namespaces_json" in keys else [],
+            "include_tasks": bool(row["include_tasks"]) if "include_tasks" in keys else True,
+            "git_author_name": row["git_author_name"] if "git_author_name" in keys else "",
+            "git_author_email": row["git_author_email"] if "git_author_email" in keys else "",
             "last_sync_at": row["last_sync_at"],
             "last_commit": row["last_commit"],
             "last_error": row["last_error"],
@@ -3657,18 +3673,29 @@ class BoardStore:
         channels: list[str] | None = None,
         auto_sync_seconds: int = 0,
         push_on_send: bool = False,
+        agent_export_mode: str = "all",
+        resource_namespaces: list[str] | None = None,
+        include_tasks: bool = True,
+        git_author_name: str = "",
+        git_author_email: str = "",
     ) -> dict[str, Any]:
         name = normalize_channel(board_name)
         ch_list = [normalize_channel(c) if c.strip() != "*" else "*" for c in (channels or []) if c.strip()]
+        ns_list = [normalize_channel(n) if n.strip() != "*" else "*" for n in (resource_namespaces or []) if n.strip()]
         vis = visibility.strip().lower() if visibility.strip().lower() in ("private", "internal", "public") else "private"
+        a_mode = (agent_export_mode or "all").strip().lower()
+        if a_mode not in ("all", "emissary_only", "opted_in", "none"):
+            a_mode = "all"
         now = utc_now()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO git_boards (
                     board_name, repo_path, remote_url, branch, visibility,
-                    channels_json, auto_sync_seconds, push_on_send, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    channels_json, auto_sync_seconds, push_on_send,
+                    agent_export_mode, resource_namespaces_json, include_tasks,
+                    git_author_name, git_author_email, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(board_name) DO UPDATE SET
                     repo_path = excluded.repo_path,
                     remote_url = CASE WHEN excluded.remote_url != '' THEN excluded.remote_url ELSE git_boards.remote_url END,
@@ -3676,7 +3703,12 @@ class BoardStore:
                     visibility = excluded.visibility,
                     channels_json = excluded.channels_json,
                     auto_sync_seconds = excluded.auto_sync_seconds,
-                    push_on_send = excluded.push_on_send
+                    push_on_send = excluded.push_on_send,
+                    agent_export_mode = excluded.agent_export_mode,
+                    resource_namespaces_json = excluded.resource_namespaces_json,
+                    include_tasks = excluded.include_tasks,
+                    git_author_name = CASE WHEN excluded.git_author_name != '' THEN excluded.git_author_name ELSE git_boards.git_author_name END,
+                    git_author_email = CASE WHEN excluded.git_author_email != '' THEN excluded.git_author_email ELSE git_boards.git_author_email END
                 """,
                 (
                     name,
@@ -3687,6 +3719,11 @@ class BoardStore:
                     _json_dumps(ch_list),
                     max(0, int(auto_sync_seconds or 0)),
                     1 if push_on_send else 0,
+                    a_mode,
+                    _json_dumps(ns_list),
+                    1 if include_tasks else 0,
+                    git_author_name.strip(),
+                    git_author_email.strip(),
                     now,
                 ),
             )
