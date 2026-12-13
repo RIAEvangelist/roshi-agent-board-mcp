@@ -30,12 +30,21 @@ from .avatars import (
     build_avatar_prompt,
     discover_project_logo,
     generate_agent_avatar,
+    generate_emissary_logo,
     generate_svg_emblem,
     inspect_local_image_gen,
     save_avatar_from_path,
 )
 from .clients import get_client_snippets
-from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore, get_db_path, get_shared_dir, get_state_dir
+from .config import (
+    CANONICAL_DAEMON_HOSTNAME,
+    ConfigStore,
+    ensure_emissary_identity,
+    get_db_path,
+    get_shared_dir,
+    get_state_dir,
+    pick_emissary_name,
+)
 from .daemon import (
     daemon_health,
     dispatch_side_effects,
@@ -43,9 +52,25 @@ from .daemon import (
     stop_daemon,
 )
 from .desktop_app import open_dashboard_window
-from .git_sync import add_git_board, sync_git_board
+from .git_sync import add_git_board, discover_local_spellwire_repos, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
+from .lifecycle import (
+    cleanup_ephemeral_threads,
+    detect_interrupted_threads,
+    evaluate_archive_eligibility,
+    get_lifecycle_status,
+    incarnate_worker,
+    mark_thread_for_archive,
+    recover_interrupted_threads,
+    reincarnate_thread,
+    run_lifecycle_sweep,
+    search_board_fuzzy,
+    search_threads_for_reincarnation,
+    should_auto_wake_dm,
+    should_auto_wake_dm_for_message,
+    star_thread,
+)
 from .store import BoardStore, compact_agent_profile, compact_message
 from .voice import (
     SPELLWIRE_VOICES,
@@ -329,6 +354,7 @@ def introduce_agent(
     announce: bool = True,
 ) -> dict[str, Any]:
     aid = _default_agent_id(agent_id)
+    eff_status = "idle" if aid == "agent-default" else status
     agent = store.register_agent(
         aid,
         alias=alias,
@@ -340,7 +366,7 @@ def introduce_agent(
         workspace_path=workspace_path,
         model_name=model_name,
         capabilities=capabilities,
-        status=status,
+        status=eff_status,
         reachability=reachability,
         webhook_url=webhook_url,
         human_partner=human_partner,
@@ -614,10 +640,11 @@ def manage_avatar(
     title="Manage Main AI Emissary & Voice Narration",
     description=(
         "Inspect or update the board's Main AI Emissary identity (the primary named avatar that communicates "
-        "directly with the human owner on behalf of peer agents and contacts), configure SpellWire-compatible "
-        "voice profiles (alloy, ash, ballad, coral, echo, fable, nova, onyx, sage, shimmer; rate 50-200%; "
-        "verbosity 1-10), check Roshi Speech MCP availability, or prepare two-voice narration for a message. "
-        "Actions: get, update, set_agent_voice, speech_status, narrate_message."
+        "directly with the human owner on behalf of peer agents and contacts; automatically self-names on fresh "
+        "installs if not yet named), generate or customize the Emissary's own logo via local GPU image gen "
+        "(FLUX.1 Schnell / SVG fallback), configure SpellWire-compatible voice profiles, check Roshi Speech MCP "
+        "availability, or prepare two-voice narration. "
+        "Actions: get, update, auto_name, generate_logo, set_agent_voice, speech_status, narrate_message."
     ),
     annotations=ToolAnnotations(
         title="Manage Main Emissary",
@@ -635,11 +662,17 @@ def manage_emissary(
     speech_rate_percent: int | None = None,
     verbosity: int | None = None,
     auto_read: bool | None = None,
+    prompt: str = "",
+    style: str = "emblem",
+    backend: str = "auto",
+    force: bool = False,
     agent_id: str = "",
     message_id: str = "",
 ) -> dict[str, Any]:
+    from .store import utc_now
+
     act = (action or "get").strip().lower().replace("-", "_")
-    cfg = config_store.load()
+    cfg = ensure_emissary_identity(config_store)
 
     if act == "speech_status":
         return {"speech": inspect_speech_mcp(cfg, force_refresh=True)}
@@ -664,9 +697,49 @@ def manage_emissary(
             return {"status": "error", "error": f"Agent '{aid}' not found."}
         return {"status": "updated", "agent": updated}
 
+    if act == "auto_name":
+        if cfg.emissary_name and not cfg.emissary_self_named and not force:
+            return {
+                "status": "already_named_by_human",
+                "emissary_name": cfg.emissary_name,
+                "note": "Already has a human-chosen name; pass force=True to self-pick a new name.",
+            }
+        chosen = pick_emissary_name(exclude=cfg.emissary_name)
+        cfg = config_store.update(emissary_name=chosen, emissary_self_named=True)
+
+    if act == "generate_logo":
+        res = generate_emissary_logo(
+            cfg.emissary_name,
+            cfg.emissary_human_partner,
+            prompt=prompt,
+            style=style,
+            backend=backend,
+            settings=cfg,
+        )
+        now = utc_now()
+        cfg = config_store.update(
+            emissary_avatar_path=str(res.get("avatar_path") or ""),
+            emissary_avatar_prompt=str(res.get("avatar_prompt") or prompt.strip()),
+            emissary_avatar_source=str(res.get("avatar_source") or ""),
+            emissary_avatar_updated_at=now,
+        )
+        return {
+            "status": res.get("status", "generated"),
+            "result": res,
+            "emissary": {
+                "name": cfg.emissary_name,
+                "human_partner": cfg.emissary_human_partner,
+                "self_named": bool(cfg.emissary_self_named),
+                "avatar_path": cfg.emissary_avatar_path,
+                "avatar_source": cfg.emissary_avatar_source,
+                "avatar_url": f"/api/emissary/avatar?v={cfg.emissary_avatar_updated_at}" if cfg.emissary_avatar_path else "",
+            },
+        }
+
     if act == "update":
         updated_cfg = config_store.update(
             emissary_name=emissary_name.strip() if emissary_name else None,
+            emissary_self_named=False if emissary_name.strip() else None,
             emissary_human_partner=human_partner.strip() if human_partner else None,
             emissary_voice=normalize_voice(voice) if voice else None,
             emissary_speech_rate=normalize_speech_rate(speech_rate_percent) if speech_rate_percent is not None else None,
@@ -677,13 +750,17 @@ def manage_emissary(
 
     return {
         "emissary": {
-            "name": cfg.emissary_name or "Kit",
-            "human_partner": cfg.emissary_human_partner or "Roshi",
+            "name": cfg.emissary_name,
+            "human_partner": cfg.emissary_human_partner,
+            "self_named": bool(cfg.emissary_self_named),
             "voice": normalize_voice(cfg.emissary_voice, "onyx"),
             "speech_rate_percent": normalize_speech_rate(cfg.emissary_speech_rate, 100),
             "verbosity": normalize_verbosity(cfg.emissary_verbosity, 5),
             "auto_read": bool(cfg.emissary_auto_read),
             "avatar_path": cfg.emissary_avatar_path,
+            "avatar_source": cfg.emissary_avatar_source,
+            "avatar_prompt": cfg.emissary_avatar_prompt,
+            "avatar_url": f"/api/emissary/avatar?v={cfg.emissary_avatar_updated_at}" if cfg.emissary_avatar_path else "",
         },
         "available_voices": SPELLWIRE_VOICES,
         "speech": inspect_speech_mcp(cfg),
@@ -816,6 +893,9 @@ def send_message(
     wake_policy: str = "wake_standby",
     sync_board: str = "",
     human_partner: str = "",
+    supersedes: str = "",
+    external_action_authorized: bool = False,
+    approval_ref: str = "",
     ttl_seconds: int = 0,
 ) -> dict[str, Any]:
     sid = _default_agent_id(sender_id)
@@ -834,6 +914,9 @@ def send_message(
         wake_policy=wake_policy,
         sync_board=sync_board,
         human_partner=human_partner,
+        supersedes=supersedes,
+        external_action_authorized=external_action_authorized,
+        approval_ref=approval_ref,
         ttl_seconds=ttl_seconds,
     )
     dispatch_side_effects(config_store.load(), msg)
@@ -848,18 +931,50 @@ def send_message(
     cold_targets = [
         d["alias"]
         for d in msg.get("deliveries", [])
-        if d.get("reachability") == "cold" or d.get("status") in ("idle", "completed", "unregistered")
+        if d.get("delivery_expectation") == "asleep_manual_resume"
     ]
+    reincarnation_res = None
+    if scope == "dm":
+        deliveries = msg.get("deliveries") or []
+        if deliveries and deliveries[0].get("delivery_expectation") == "asleep_manual_resume":
+            explicit_spawn = (wake_policy or "").strip().lower() == "spawn_successor"
+            wake_ok = False
+            wake_reason = "queue"
+            if (wake_policy or "wake_standby").strip().lower() != "queue":
+                wake_ok, wake_reason = should_auto_wake_dm_for_message(
+                    store,
+                    config_store.load(),
+                    msg,
+                    deliveries[0]["agent_id"],
+                )
+            if (explicit_spawn or wake_ok) and deliveries[0].get("can_reincarnate"):
+                try:
+                    reincarnation_res = reincarnate_thread(
+                        store,
+                        config_store,
+                        deliveries[0]["agent_id"],
+                        dm_message=msg,
+                        origin="manual" if explicit_spawn else "auto_dm",
+                    )
+                except Exception as exc:
+                    reincarnation_res = {"status": "error", "error": str(exc)}
+            elif not explicit_spawn and wake_reason in ("recipient_is_ephemeral_clone", "skipped_ack_pingpong"):
+                reincarnation_res = {"status": "skipped_anti_loop", "reason": wake_reason}
+
     out: dict[str, Any] = {
         "message": msg,
         "delivered_to_count": len(msg.get("deliveries", [])),
         "cold_or_idle_recipients": cold_targets,
+        "delivery_expectation": msg.get("delivery_expectation", ""),
         "note": (
-            "Queued durably for idle/cold recipients — will auto-inject on their next turn or immediately if they arm a standby listener."
+            msg.get("recipient_asleep_notice")
+            or "Queued durably for sleeping recipients — will NOT auto-wake until resumed or reincarnated."
             if cold_targets
             else "Dispatched to active/standby recipients."
         ),
     }
+    if reincarnation_res is not None:
+        out["reincarnation"] = reincarnation_res
     if git_sync_result is not None:
         out["git_sync"] = git_sync_result
     return out
@@ -1299,7 +1414,9 @@ def manage_resources(
         open_world_hint=False,
     ),
 )
-def search_board(query: str, limit: int = 25) -> dict[str, Any]:
+def search_board(query: str, limit: int = 25, fuzzy: bool = False) -> dict[str, Any]:
+    if fuzzy:
+        return search_board_fuzzy(store, query, limit=limit)
     return store.search(query, limit=limit)
 
 
@@ -1396,9 +1513,273 @@ def manage_git_sync(
             return sync_git_board(store, board_name, direction=direction)
         results = [sync_git_board(store, b["board_name"], direction=direction) for b in store.list_git_boards()]
         return {"count": len(results), "results": results}
+    if act == "discover_spellwire":
+        return {"spellwire_repos": discover_local_spellwire_repos()}
     if act == "remove":
         return {"removed": store.remove_git_board(board_name), "board_name": board_name}
-    return {"git_boards": store.list_git_boards()}
+    return {"git_boards": store.list_git_boards(), "spellwire_repos": discover_local_spellwire_repos()}
+
+
+@mcp.tool(
+    title="Manage Local Message Screening & Command Guard",
+    description=(
+        "Inspect or update SpellWire-compatible local message screening & command permission rules "
+        "(Default: Restricted, per-sender send/execute Allow/Deny/Inherit), list held/caution messages, "
+        "or record an explicit one-message human override ('allow_once'). "
+        "Actions: status, update_policy, list_held, allow_once."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Screening",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_screening(
+    action: str = "status",
+    allow_commands_default: bool | None = None,
+    sender_id: str = "",
+    send_policy: str = "",
+    execute_policy: str = "",
+    remove_sender: str = "",
+    message_id: str = "",
+    approved_by: str = "human",
+    reason: str = "",
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower().replace("-", "_")
+    if act == "update_policy":
+        pol = store.update_screening_policy(
+            allow_commands_default=allow_commands_default,
+            sender_id=sender_id,
+            send_policy=send_policy,
+            execute_policy=execute_policy,
+            remove_sender=remove_sender,
+        )
+        return {"status": "updated", "policy": pol}
+    if act == "allow_once":
+        if not message_id:
+            return {"status": "error", "error": "message_id is required for action='allow_once'."}
+        updated = store.allow_message_once(message_id, approved_by=approved_by, reason=reason)
+        if not updated:
+            return {"status": "error", "error": f"Message '{message_id}' not found."}
+        return {"status": "approved_once", "message": updated}
+    if act == "list_held":
+        return {"held_messages": store.list_held_messages(limit=50), "policy": store.get_screening_policy()}
+    return {"policy": store.get_screening_policy(), "held_count": len(store.list_held_messages(limit=50))}
+
+
+@mcp.tool(
+    title="Manage Thread Lifecycle, Stars, Archival & Reincarnation",
+    description=(
+        "Manage thread lifecycle markers, rotating archival (OFF by default; Antigravity sidebar only), "
+        "stale channel delivery pruning, and Antigravity successor reincarnation. "
+        "Actions: 'status' (policy + counts), 'configure' (toggle rotating archival, 28d/7d/3h timings, prefixes), "
+        "'star' (prepend ⭐ to title + protect from cleanup without pinning), 'unstar' (remove ⭐), "
+        "'mark_archive' (prepend 💀 + start 7-day grace period), 'unmark_archive' (remove 💀 + reset timer), "
+        "'reincarnate' (spawn fresh Antigravity successor with 🔥 prefix for 3h), "
+        "'check_eligibility' (inspect protection/blocker/automation/blue-dot guards), "
+        "'sweep' (dry_run preview or execute rotating sweep), 'sweep_deliveries' (prune dead #general deliveries while keeping DMs/@mentions)."
+    ),
+    annotations=ToolAnnotations(
+        title="Manage Thread Lifecycle",
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
+    ),
+)
+def manage_thread_lifecycle(
+    action: str = "status",
+    agent_id: str = "",
+    query: str = "",
+    rotating_archival_enabled: bool | None = None,
+    archive_mark_after_days: float | None = None,
+    archive_grace_days: float | None = None,
+    reincarnate_badge_hours: float | None = None,
+    ephemeral_clone_idle_minutes: float | None = None,
+    star_prefix: str = "",
+    archive_mark_prefix: str = "",
+    reincarnate_prefix: str = "",
+    reincarnate_model: str = "",
+    worker_prefix: str = "",
+    worker_idle_delete_minutes: float | None = None,
+    worker_snapshot_before_delete: bool | None = None,
+    auto_wake_on_dm: str = "",
+    auto_reincarnate_cleanup: str = "",
+    auto_restart_interrupted: bool | None = None,
+    interrupted_silent_minutes: float | None = None,
+    interrupted_recency_hours: float | None = None,
+    delivery_expire_idle_hours: float | None = None,
+    title: str = "",
+    goal: str = "",
+    context_summary: str = "",
+    files: list[str] | None = None,
+    project_name: str = "",
+    project_id: str = "",
+    workspace_path: str = "",
+    reference_agent_id: str = "",
+    reply_channel: str = "",
+    priority: str = "normal",
+    reason: str = "",
+    model: str = "",
+    origin: str = "manual",
+    limit: int = 10,
+    force: bool = False,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    act = (action or "status").strip().lower().replace("-", "_")
+    target_id = _default_agent_id(agent_id) if agent_id or act in ("star", "unstar", "mark_archive", "unmark_archive", "check_eligibility") else ""
+
+    if act == "configure":
+        updates: dict[str, Any] = {}
+        if rotating_archival_enabled is not None:
+            updates["rotating_archival_enabled"] = bool(rotating_archival_enabled)
+        if archive_mark_after_days is not None:
+            updates["archive_mark_after_days"] = max(1.0, float(archive_mark_after_days))
+        if archive_grace_days is not None:
+            updates["archive_grace_days"] = max(0.5, float(archive_grace_days))
+        if reincarnate_badge_hours is not None:
+            updates["reincarnate_badge_hours"] = max(0.1, float(reincarnate_badge_hours))
+        if ephemeral_clone_idle_minutes is not None:
+            updates["ephemeral_clone_idle_minutes"] = max(1.0, float(ephemeral_clone_idle_minutes))
+        if star_prefix.strip():
+            updates["star_prefix"] = star_prefix.strip()
+        if archive_mark_prefix.strip():
+            updates["archive_mark_prefix"] = archive_mark_prefix.strip()
+        if reincarnate_prefix.strip():
+            updates["reincarnate_prefix"] = reincarnate_prefix.strip()
+        if reincarnate_model.strip():
+            updates["reincarnate_model"] = reincarnate_model.strip()
+        if worker_prefix.strip():
+            updates["worker_prefix"] = worker_prefix.strip()
+        if worker_idle_delete_minutes is not None:
+            updates["worker_idle_delete_minutes"] = max(1.0, float(worker_idle_delete_minutes))
+        if worker_snapshot_before_delete is not None:
+            updates["worker_snapshot_before_delete"] = bool(worker_snapshot_before_delete)
+        if auto_wake_on_dm.strip().lower() in ("off", "urgent_only", "all_dm"):
+            updates["auto_wake_on_dm"] = auto_wake_on_dm.strip().lower()
+        if auto_reincarnate_cleanup.strip().lower() in ("delete", "archive"):
+            updates["auto_reincarnate_cleanup"] = auto_reincarnate_cleanup.strip().lower()
+        if auto_restart_interrupted is not None:
+            updates["auto_restart_interrupted"] = bool(auto_restart_interrupted)
+        if interrupted_silent_minutes is not None:
+            updates["interrupted_silent_minutes"] = max(1.0, float(interrupted_silent_minutes))
+        if interrupted_recency_hours is not None:
+            updates["interrupted_recency_hours"] = max(1.0, float(interrupted_recency_hours))
+        if delivery_expire_idle_hours is not None:
+            updates["delivery_expire_idle_hours"] = max(0.0, float(delivery_expire_idle_hours))
+        if updates:
+            config_store.update(**updates)
+        return {"status": "updated", **get_lifecycle_status(store, config_store)}
+
+    if act == "star":
+        return star_thread(store, config_store, target_id, star=True)
+    if act == "unstar":
+        return star_thread(store, config_store, target_id, star=False)
+    if act == "mark_archive":
+        return mark_thread_for_archive(store, config_store, target_id, mark=True, force=force)
+    if act == "unmark_archive":
+        return mark_thread_for_archive(store, config_store, target_id, mark=False)
+    if act in ("find_for_reincarnate", "search_reincarnate"):
+        if not query.strip():
+            return {"status": "error", "error": "query is required for fuzzy thread search."}
+        matches = search_threads_for_reincarnation(store, query.strip(), limit=limit)
+        return {"query": query.strip(), "count": len(matches), "matches": matches}
+    if act == "fuzzy_search":
+        if not query.strip():
+            return {"status": "error", "error": "query is required for full-thread fuzzy search."}
+        return search_board_fuzzy(store, query.strip(), limit=limit)
+    if act == "incarnate_worker":
+        return incarnate_worker(
+            store,
+            config_store,
+            title=title or reason or "Temporary Worker",
+            goal=goal or reason or context_summary,
+            parent_agent_id=_default_agent_id(agent_id),
+            context_summary=context_summary,
+            files=files,
+            project_name=project_name,
+            project_id=project_id,
+            workspace_path=workspace_path,
+            reference_agent_id=reference_agent_id,
+            model=model,
+            reply_channel=reply_channel,
+            priority=priority,
+            idle_delete_minutes=worker_idle_delete_minutes,
+        )
+    if act == "reincarnate":
+        if query.strip() and not agent_id.strip():
+            matches = [m for m in search_threads_for_reincarnation(store, query.strip(), limit=limit) if m.get("can_reincarnate")]
+            if dry_run:
+                return {
+                    "status": "dry_run_matches",
+                    "query": query.strip(),
+                    "matches": matches,
+                    "note": "Review matched threads and call again with dry_run=False (or pass a specific agent_id) to reincarnate.",
+                }
+            spawned = []
+            for m in matches[: min(len(matches), 5)]:
+                spawned.append(
+                    reincarnate_thread(
+                        store,
+                        config_store,
+                        m["agent_id"],
+                        reason=reason or f"Manual topic reincarnation: {query.strip()}",
+                        model=model,
+                        origin=origin or "manual",
+                    )
+                )
+            return {"status": "reincarnated_batch", "query": query.strip(), "count": len(spawned), "results": spawned}
+        if not agent_id:
+            return {"status": "error", "error": "Provide agent_id (or @alias) or a topic query to reincarnate."}
+        return reincarnate_thread(store, config_store, agent_id, reason=reason, model=model, origin=origin or "manual")
+    if act == "check_eligibility":
+        ag = store.get_agent(target_id)
+        if not ag:
+            return {"status": "error", "error": f"Unknown agent/thread '{target_id}'."}
+        return evaluate_archive_eligibility(store, ag, settings=config_store.load())
+    if act == "sweep_deliveries":
+        cfg = config_store.load()
+        hrs = float(delivery_expire_idle_hours) if delivery_expire_idle_hours is not None else cfg.delivery_expire_idle_hours
+        if dry_run:
+            cnt = store.count_stale_channel_deliveries(idle_hours=hrs)
+            return {
+                "status": "dry_run",
+                "stale_channel_deliveries_prunable": cnt,
+                "idle_hours": hrs,
+                "note": "Only expires broad channel/global broadcasts for idle/archived threads; preserves all DMs and @mentions. Set dry_run=False to execute.",
+            }
+        pruned = store.sweep_stale_channel_deliveries(idle_hours=hrs)
+        return {
+            "status": "swept",
+            "deliveries_expired": pruned,
+            "idle_hours": hrs,
+            "stats": store.get_stats(),
+        }
+    if act in ("recover_interrupted", "detect_interrupted", "restart_interrupted"):
+        aids = [agent_id] if agent_id.strip() else None
+        return recover_interrupted_threads(
+            store,
+            config_store,
+            dry_run=True if act == "detect_interrupted" else bool(dry_run),
+            agent_ids=aids,
+            silent_minutes=interrupted_silent_minutes,
+            recency_hours=interrupted_recency_hours,
+            model=model,
+        )
+    if act == "cleanup_ephemeral":
+        return cleanup_ephemeral_threads(
+            store,
+            config_store,
+            dry_run=bool(dry_run),
+            force_all_idle=bool(force),
+            purge_expired_rows=bool(force),
+        )
+    if act == "sweep":
+        return run_lifecycle_sweep(store, config_store, dry_run=bool(dry_run), include_delivery_sweep=True)
+
+    return get_lifecycle_status(store, config_store)
 
 
 @mcp.tool(

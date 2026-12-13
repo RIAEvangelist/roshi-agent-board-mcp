@@ -128,8 +128,24 @@ def build_narration_parts(
         if sender_voice != emissary_voice
         else ""
     )
+    superseded_by = message.get("superseded_by") or []
+    sup_warn = (
+        f"Warning. This message was superseded by correction {superseded_by[-1]}. Treat that linked correction as current. "
+        if superseded_by
+        else ""
+    )
+    corr_cue = (
+        f" This is a correction to message {message['supersedes']}."
+        if message.get("supersedes")
+        else ""
+    )
+    ext_auth = (
+        f" External action is authorized under approval reference {message.get('approval_ref') or 'specified'}."
+        if message.get("external_action_authorized")
+        else ""
+    )
 
-    intro = f"{emissary_name} here. Message from {sender_name}{partner_phrase} {where}.{subj_phrase}{voice_cue}"
+    intro = f"{sup_warn}{emissary_name} here. Message from {sender_name}{partner_phrase} {where}.{subj_phrase}{corr_cue}{ext_auth}{voice_cue}"
     spoken_body = strip_markdown_for_speech(str(message.get("body") or ""))
 
     parts: list[dict[str, Any]] = [

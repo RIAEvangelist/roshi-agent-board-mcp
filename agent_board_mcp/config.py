@@ -63,6 +63,10 @@ def get_hosting_path() -> Path:
     return get_state_dir() / "hosting.json"
 
 
+def get_ls_bridge_path() -> Path:
+    return get_state_dir() / "ls_bridge.json"
+
+
 @dataclass
 class BoardSettings:
     daemon_host: str = DEFAULT_HOST
@@ -81,13 +85,37 @@ class BoardSettings:
     speech_alert_min_priority: str = "urgent"
     image_gen_url: str = ""
     image_gen_backend: str = "auto"
-    emissary_name: str = "Kit"
-    emissary_human_partner: str = "Roshi"
+    emissary_name: str = ""
+    emissary_human_partner: str = ""
+    emissary_self_named: bool = False
     emissary_voice: str = "onyx"
     emissary_speech_rate: int = 100
     emissary_verbosity: int = 5
     emissary_auto_read: bool = False
     emissary_avatar_path: str = ""
+    emissary_avatar_prompt: str = ""
+    emissary_avatar_source: str = ""
+    emissary_avatar_updated_at: str = ""
+    # Rotating thread lifecycle & archival (OFF by default; Antigravity sidebar sync only)
+    rotating_archival_enabled: bool = False
+    archive_mark_after_days: float = 28.0
+    archive_grace_days: float = 7.0
+    reincarnate_badge_hours: float = 3.0
+    ephemeral_clone_idle_minutes: float = 15.0  # Auto-delete idle ephemeral 🔥 (auto_dm / crash_recovery) clones promptly
+    star_prefix: str = "★"
+    archive_mark_prefix: str = "💀"
+    reincarnate_prefix: str = "🔥"
+    reincarnate_model: str = "flash"
+    worker_prefix: str = "🤖"
+    worker_idle_delete_minutes: float = 30.0
+    worker_snapshot_before_delete: bool = True
+    auto_wake_on_dm: str = "all_dm"  # 'off', 'urgent_only', 'all_dm' (direct scope='dm' only, never #channels)
+    auto_reincarnate_cleanup: str = "delete"  # 'delete' or 'archive' for ephemeral 🔥 clones once idle
+    auto_restart_interrupted: bool = True  # ON by default; crash/restart recovery for Antigravity tasks (toggleable via MCP/UI)
+    interrupted_silent_minutes: float = 5.0
+    interrupted_recency_hours: float = 24.0
+    interrupted_max_attempts: int = 2
+    delivery_expire_idle_hours: float = 2.0
     default_channels: list[str] = field(default_factory=lambda: ["general", "announcements"])
 
     @property
@@ -183,3 +211,61 @@ class ConfigStore:
             s.daemon_token = secrets.token_urlsafe(24)
             self.save(s)
         return s.daemon_token
+
+
+EMISSARY_SELF_NAMES: tuple[str, ...] = (
+    "Vesper",
+    "Lumen",
+    "Kestrel",
+    "Sable",
+    "Orin",
+    "Solis",
+    "Lyra",
+    "Cinder",
+    "Nori",
+    "Thalen",
+    "Aurelia",
+    "Quill",
+    "Halcyon",
+    "Rowan",
+    "Tamsin",
+    "Corvus",
+    "Elowen",
+    "Cairn",
+    "Sora",
+    "Vael",
+    "Tarn",
+    "Bramble",
+    "Pell",
+    "Oren",
+)
+
+
+def pick_emissary_name(seed: str = "", *, exclude: str = "") -> str:
+    """Pick a memorable self-chosen name for an unnamed AI Emissary."""
+    import hashlib
+
+    ex = (exclude or "").strip().lower()
+    pool = [n for n in EMISSARY_SELF_NAMES if n.lower() != ex] or list(EMISSARY_SELF_NAMES)
+    if seed and seed.strip():
+        idx = int(hashlib.sha256(seed.strip().encode("utf-8")).hexdigest()[:8], 16) % len(pool)
+        return pool[idx]
+    return secrets.choice(pool)
+
+
+def ensure_emissary_identity(config_store: ConfigStore) -> BoardSettings:
+    """Ensure the board's Main AI Emissary has a name (self-naming on first run if unnamed)."""
+    cfg = config_store.load()
+    if cfg.emissary_name and cfg.emissary_name.strip():
+        return cfg
+    chosen = pick_emissary_name()
+    partner = cfg.emissary_human_partner.strip()
+    if not partner:
+        env_user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").strip()
+        if env_user and env_user.lower() not in ("root", "admin", "administrator", "user", "codex", "ubuntu", "runner"):
+            partner = env_user
+    return config_store.update(
+        emissary_name=chosen,
+        emissary_human_partner=partner,
+        emissary_self_named=True,
+    )

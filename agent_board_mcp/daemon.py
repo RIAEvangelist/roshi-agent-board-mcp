@@ -59,6 +59,7 @@ from .hosting import (
     verify_bearer_header,
 )
 from .lifecycle import (
+    cleanup_ephemeral_threads,
     detect_interrupted_threads,
     get_lifecycle_status,
     incarnate_worker,
@@ -69,6 +70,7 @@ from .lifecycle import (
     search_board_fuzzy,
     search_threads_for_reincarnation,
     should_auto_wake_dm,
+    should_auto_wake_dm_for_message,
     star_thread,
 )
 from .roshi_ecosystem import build_local_urllib_opener, internal_fallback_url
@@ -84,6 +86,10 @@ from .voice import (
 )
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+_RESTART_COALESCE_LOCK = threading.Lock()
+_RESTART_IN_FLIGHT = False
+_LAST_RESTART_RECOVERY_TS = 0.0
 
 
 def _urlopen_local(req: str | urllib.request.Request, timeout: float = 3.0) -> Any:
@@ -1053,9 +1059,9 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     <label class="lc-toggle-card" id="lc-recovery-card" style="margin-top:0;">
       <span style="display:flex;align-items:center;gap:10px;color:var(--text);font-size:12.5px;">
         <input id="lc-auto-recover" type="checkbox" style="width:auto;margin:0;accent-color:#34d399;" onchange="$('#lc-recovery-card')?.classList.toggle('is-on', this.checked); if($('#lc-recovery-pill')){$('#lc-recovery-pill').textContent=this.checked?'ACTIVE':'OFF'; $('#lc-recovery-pill').className=this.checked?'pill ok':'pill';}">
-        <span><strong>Auto-Restart Interrupted Tasks</strong> <span class="sub">(recover crashed/restarted Antigravity tasks silent &ge;15m; max 2 attempts)</span></span>
+        <span><strong>Auto-Restart Interrupted Tasks</strong> <span class="sub">(ON by default; instant trigger on Antigravity restart + periodic sweep; max 2 attempts)</span></span>
       </span>
-      <span class="pill" id="lc-recovery-pill">OFF</span>
+      <span class="pill ok" id="lc-recovery-pill">ACTIVE</span>
     </label>
     <div class="row">
       <div style="flex:1">
@@ -1108,6 +1114,10 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       <div style="flex:1">
         <label class="sub">🤖 Idle Delete (min)</label>
         <input id="lc-worker-min" type="number" min="1" step="5" value="30">
+      </div>
+      <div style="flex:1">
+        <label class="sub">⚡ Silent Cutoff (min)</label>
+        <input id="lc-silent-min" type="number" min="1" step="1" value="5">
       </div>
       <div style="flex:1">
         <label class="sub">Expire Idle #ch (hrs)</label>
@@ -1758,10 +1768,12 @@ function renderAgentsDirectory(allAgents) {
     const isStarred = !!a.protected || a.lifecycle_state === 'starred';
     const isMarkedArch = a.lifecycle_state === 'marked_archive' || !!a.marked_for_archive_at;
     const isReinc = !!a.reincarnated_at;
+    const isTempWorker = a.lifecycle_state === 'ephemeral_worker';
     const lcBadges = [
       isStarred ? `<span class="badge" style="color:var(--gold);border-color:var(--gold-soft);" title="Protected from rotating archival">★ Protected</span>` : '',
       isMarkedArch ? `<span class="badge b-urgent" title="Marked for archival — click Rescue to remove 💀">💀 Archival Queue</span>` : '',
-      isReinc ? `<span class="badge b-high" title="Freshly reincarnated successor (temporary 🔥 marker)">🔥 Reincarnated</span>` : '',
+      isReinc ? `<span class="badge b-high" title="Freshly reincarnated successor (🔥 disappears on human interaction or after 3h)">🔥 Reincarnated</span>` : '',
+      isTempWorker ? `<span class="badge b-standby" title="Temporary worker (🤖 disappears on human interaction; auto-snapshots &amp; self-deletes after 30m idle)">🤖 Temp Worker</span>` : '',
       a.awaiting_human_review ? `<span class="badge" style="color:var(--accent);" title="Completed but not yet opened by human (blue-dot guard)">● Needs Review</span>` : '',
     ].filter(Boolean).join('');
     const defaultPrompt = a.avatar_prompt || `Minimal Zen medallion icon for ${title}${a.project_name ? ' (' + a.project_name + ')' : ''}${a.role ? ' — ' + a.role : ''}`;
@@ -2175,6 +2187,7 @@ async function refreshLifecycleStatusUI() {
     if ($('#lc-phoenix-prefix')) $('#lc-phoenix-prefix').value = p.reincarnate_prefix || '🔥';
     if ($('#lc-worker-prefix')) $('#lc-worker-prefix').value = p.worker_prefix || '🤖';
     if ($('#lc-worker-min')) $('#lc-worker-min').value = p.worker_idle_delete_minutes ?? 30;
+    if ($('#lc-silent-min')) $('#lc-silent-min').value = p.interrupted_silent_minutes ?? 5;
     if ($('#lc-deliv-hours')) $('#lc-deliv-hours').value = p.delivery_expire_idle_hours ?? 2;
     if ($('#lc-auto-wake')) $('#lc-auto-wake').value = p.auto_wake_on_dm || 'all_dm';
     if ($('#lc-clone-cleanup')) $('#lc-clone-cleanup').value = p.auto_reincarnate_cleanup || 'delete';
@@ -2220,6 +2233,7 @@ async function saveLifecycleSettings() {
     auto_wake_on_dm: $('#lc-auto-wake')?.value || 'all_dm',
     auto_reincarnate_cleanup: $('#lc-clone-cleanup')?.value || 'delete',
     auto_restart_interrupted: !!$('#lc-auto-recover')?.checked,
+    interrupted_silent_minutes: parseFloat($('#lc-silent-min')?.value || '5') || 5,
     delivery_expire_idle_hours: parseFloat($('#lc-deliv-hours')?.value || '2'),
   };
   await api('/api/lifecycle/configure', {
@@ -3764,6 +3778,7 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         ("archive_mark_after_days", float),
                         ("archive_grace_days", float),
                         ("reincarnate_badge_hours", float),
+                        ("ephemeral_clone_idle_minutes", float),
                         ("worker_idle_delete_minutes", float),
                         ("interrupted_silent_minutes", float),
                         ("interrupted_recency_hours", float),
@@ -3821,14 +3836,70 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
 
                 if path == "/api/lifecycle/interrupted":
                     aids = body.get("agent_ids")
+                    ex_ids = body.get("exclude_agent_ids")
                     res = recover_interrupted_threads(
                         store,
                         config_store,
                         dry_run=bool(body.get("dry_run", True)),
                         agent_ids=list(aids) if isinstance(aids, list) else None,
+                        exclude_agent_ids=list(ex_ids) if isinstance(ex_ids, list) else None,
+                        silent_minutes=float(body["silent_minutes"]) if body.get("silent_minutes") is not None else None,
                         model=str(body.get("model") or ""),
                     )
                     self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/cleanup-ephemeral":
+                    res = cleanup_ephemeral_threads(
+                        store,
+                        config_store,
+                        dry_run=bool(body.get("dry_run", False)),
+                        force_all_idle=bool(body.get("force", False)),
+                        purge_expired_rows=bool(body.get("purge_expired_rows", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/on-restart":
+                    global _RESTART_IN_FLIGHT, _LAST_RESTART_RECOVERY_TS
+                    cfg_now = config_store.load()
+                    if not bool(getattr(cfg_now, "auto_restart_interrupted", True)):
+                        self._send_json({"status": "disabled", "auto_restart_interrupted": False})
+                        return
+                    ex_ids = body.get("exclude_agent_ids")
+                    s_min = float(body.get("silent_minutes", 1.0))
+
+                    # Coalesce simultaneous hook calls triggered when Antigravity restarts so only ONE recovery pass runs!
+                    with _RESTART_COALESCE_LOCK:
+                        now_m = time.monotonic()
+                        if _RESTART_IN_FLIGHT or (now_m - _LAST_RESTART_RECOVERY_TS) < 45.0:
+                            self._send_json(
+                                {"status": "coalesced", "reason": "restart_recovery_already_running_or_recent"},
+                                HTTPStatus.ACCEPTED,
+                            )
+                            return
+                        _RESTART_IN_FLIGHT = True
+                        _LAST_RESTART_RECOVERY_TS = now_m
+
+                    def _bg_recover() -> None:
+                        global _RESTART_IN_FLIGHT
+                        try:
+                            recover_interrupted_threads(
+                                store,
+                                config_store,
+                                dry_run=False,
+                                exclude_agent_ids=list(ex_ids) if isinstance(ex_ids, list) else None,
+                                silent_minutes=s_min,
+                                from_restart=True,
+                            )
+                        except Exception:
+                            pass
+                        finally:
+                            with _RESTART_COALESCE_LOCK:
+                                _RESTART_IN_FLIGHT = False
+
+                    threading.Thread(target=_bg_recover, daemon=True).start()
+                    self._send_json({"status": "accepted", "silent_minutes": s_min}, HTTPStatus.ACCEPTED)
                     return
 
                 if path == "/api/lifecycle/incarnate-worker":
@@ -3993,8 +4064,11 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         dels = msg.get("deliveries") or []
                         if dels and dels[0].get("delivery_expectation") == "asleep_manual_resume" and dels[0].get("can_reincarnate"):
                             explicit_spawn = eff_wake.strip().lower() == "spawn_successor"
-                            auto_wake = eff_wake.strip().lower() != "queue" and should_auto_wake_dm(cfg, priority=msg.get("priority", "normal"))
-                            if explicit_spawn or auto_wake:
+                            wake_ok = False
+                            wake_reason = "queue"
+                            if eff_wake.strip().lower() != "queue":
+                                wake_ok, wake_reason = should_auto_wake_dm_for_message(store, cfg, msg, dels[0]["agent_id"])
+                            if explicit_spawn or wake_ok:
                                 try:
                                     reinc_res = reincarnate_thread(
                                         store,
@@ -4005,6 +4079,8 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                                     )
                                 except Exception as exc:
                                     reinc_res = {"status": "error", "error": str(exc)}
+                            elif not explicit_spawn and wake_reason in ("recipient_is_ephemeral_clone", "skipped_ack_pingpong"):
+                                reinc_res = {"status": "skipped_anti_loop", "reason": wake_reason}
                     out_payload: dict[str, Any] = {"message": msg}
                     if reinc_res is not None:
                         out_payload["reincarnation"] = reinc_res
@@ -4156,11 +4232,38 @@ def create_server(
         local_hostname=_LAN_CANON_HOST,
         get_state_fn=_lan_state,
     )
-    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.allow_reuse_address = (sys.platform != "win32")
     from .lan_share import bind_http_server_with_fallback
 
     srv, _actual_port, _fell_back = bind_http_server_with_fallback(ThreadingHTTPServer, host, port, handler)
     return srv
+
+
+def _acquire_daemon_singleton_lock(lock_path: Path) -> Any | None:
+    """Acquire a non-blocking OS file lock so only ONE daemon-run instance can ever run at a time."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n".encode("ascii"))
+        fh.flush()
+        return fh
+    except OSError:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        return None
 
 
 def _branded_daemon_launch(host: str, port: int) -> tuple[Path, dict[str, str], dict[str, str]]:
@@ -4226,6 +4329,12 @@ def run_daemon_foreground(
     except Exception:
         pass
     cs = config_store or ConfigStore()
+    lock_fh = None
+    if store is None and config_store is None:
+        lock_fh = _acquire_daemon_singleton_lock(cs.path.parent / "daemon.lock")
+        if lock_fh is None:
+            # Another daemon-run instance already holds the exclusive OS lock; exit cleanly!
+            return
     cfg = cs.load()
     hcfg = load_hosting_config(cs.path.parent)
     if host:
@@ -4248,10 +4357,18 @@ def run_daemon_foreground(
 
     def _auto_sync_loop() -> None:
         last_run: dict[str, float] = {}
+        last_ephemeral_cleanup = 0.0
         last_lifecycle_sweep = 0.0
         while not stop_evt.is_set():
             try:
                 now_m = time.monotonic()
+                # Fast ephemeral cleanup every 2 minutes so finished 🔥/🤖 clones self-clean promptly!
+                if now_m - last_ephemeral_cleanup >= 120.0:
+                    last_ephemeral_cleanup = now_m
+                    try:
+                        cleanup_ephemeral_threads(db_for_sync, cs, dry_run=False)
+                    except Exception:
+                        pass
                 if now_m - last_lifecycle_sweep >= 900.0:
                     last_lifecycle_sweep = now_m
                     try:
@@ -4290,6 +4407,11 @@ def run_daemon_foreground(
             state_path.unlink(missing_ok=True)
         except Exception:
             pass
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except Exception:
+                pass
 
 
 def daemon_health(config_store: ConfigStore | None = None) -> dict[str, Any]:

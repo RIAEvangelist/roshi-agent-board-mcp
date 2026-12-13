@@ -369,10 +369,10 @@ def build_avatar_prompt(agent: dict[str, Any], *, custom_prompt: str = "", style
 
     style_key = (style or "badge").strip().lower()
     style_hints = {
-        "badge": "modern minimalist circular Zen enso emblem icon, gold and luminous cyan accents, crisp geometric vector-like clarity, centered composition, clean dark slate isolation, no text, no letters, no watermark",
-        "mascot": "stylized minimal futuristic guardian avatar portrait inside a clean circular gold-and-cyan Zen ring, crisp edges, studio lighting, centered, no text, no watermark",
-        "emblem": "sleek geometric heraldic tech emblem, brushed gold and glowing teal linework, centered symmetrical icon on deep dark navy background, high contrast, no text",
-        "minimal": "ultra-clean flat minimalist app icon symbol, warm gold and sky blue highlights, centered, crisp vector silhouette, no text",
+        "badge": "modern minimalist circular brushed-gold and luminous cyan Zen enso medallion icon, centered symmetrical emblem filling 80 percent of the square frame, crisp vector-like clarity, soft studio glow, deep midnight-indigo background, no text, no letters, no watermark",
+        "mascot": "stylized minimal futuristic guardian avatar portrait centered inside a circular brushed-gold and cyan Zen ring filling 80 percent of the square frame, crisp edges, balanced studio lighting, deep slate background, no text, no watermark",
+        "emblem": "sleek geometric heraldic tech emblem, brushed gold and glowing teal linework, centered symmetrical icon filling 80 percent of the square frame on deep dark navy background, high contrast, crisp detail, no text",
+        "minimal": "ultra-clean flat minimalist app icon symbol, warm gold and sky blue highlights, centered filling 78 percent of the square frame, crisp vector silhouette, deep slate background, no text",
     }
     hint = style_hints.get(style_key, style_hints["badge"])
     return f"{base}. {hint}."
@@ -733,14 +733,17 @@ def _generate_via_openai_images(endpoint_url: str, prompt: str, *, model_name: s
     raise RuntimeError("Local /v1/images/generations response missing b64_json and url")
 
 
-def _generate_via_automatic1111(endpoint_url: str, prompt: str, *, size: int = 512) -> bytes:
+def _generate_via_automatic1111(endpoint_url: str, prompt: str, *, model_name: str = "", size: int = 512) -> bytes:
+    low = (model_name or "").lower()
+    is_schnell = "schnell" in low or "flux" in low
+    is_fast = is_schnell or any(k in low for k in ("turbo", "lightning", "lcm"))
     payload = {
         "prompt": prompt,
-        "negative_prompt": "text, letters, watermark, blurry, deformed, ugly, low quality, signature",
+        "negative_prompt": "" if is_schnell else "text, letters, watermark, blurry, deformed, ugly, low quality, signature",
         "width": size,
         "height": size,
-        "steps": 20,
-        "cfg_scale": 6.5,
+        "steps": 4 if is_fast else 20,
+        "cfg_scale": 1.0 if is_schnell else (1.5 if is_fast else 6.5),
     }
     code, data = _http_json(
         f"{endpoint_url.rstrip('/')}/sdapi/v1/txt2img",
@@ -947,8 +950,14 @@ def generate_agent_avatar(
             if endpoint:
                 if runner_id == "comfyui" or provider == "comfyui":
                     raw_img = _generate_via_comfyui(endpoint, full_prompt, model_name=model_name, size=size)
-                elif provider == "automatic1111" or runner_id == "automatic1111":
-                    raw_img = _generate_via_automatic1111(endpoint, full_prompt, size=size)
+                elif provider == "automatic1111" or runner_id in ("automatic1111", "stable-diffusion.cpp"):
+                    try:
+                        raw_img = _generate_via_automatic1111(endpoint, full_prompt, model_name=model_name, size=size)
+                    except Exception:
+                        if runner_id == "stable-diffusion.cpp":
+                            raw_img = _generate_via_openai_images(endpoint, full_prompt, model_name=model_name, size=size)
+                        else:
+                            raise
                 else:
                     raw_img = _generate_via_openai_images(endpoint, full_prompt, model_name=model_name, size=size)
             elif runner_id == "stable-diffusion.cpp":
@@ -1039,6 +1048,75 @@ def generate_agent_avatar(
             else "No local image generation model installed yet; applied crisp transparent SVG role emblem."
         ),
     }
+
+
+def build_emissary_logo_prompt(emissary_name: str, human_partner: str = "", *, custom_prompt: str = "", style: str = "emblem") -> str:
+    """Build a crisp, distinctive celestial emblem prompt for the user's Main AI Emissary."""
+    if custom_prompt and custom_prompt.strip():
+        base = custom_prompt.strip()
+    else:
+        name = (emissary_name or "Emissary").strip()
+        base = (
+            f"Iconic personal crest medallion emblem for '{name}', Main AI Emissary and voice bridge, "
+            "a sculpted glowing celestial compass-star intertwined with a delicate brushed-gold Zen enso ring and luminous teal filament arcs"
+        )
+    style_key = (style or "emblem").strip().lower()
+    style_hints = {
+        "emblem": "centered symmetrical luxury app icon filling 82 percent of the square frame, brushed champagne gold and luminous cyan-teal glow on deep midnight-indigo slate background, crisp geometric studio clarity, balanced lighting, no text, no letters, no watermark",
+        "badge": "modern minimalist circular brushed-gold and luminous cyan Zen enso medallion icon, centered symmetrical emblem filling 82 percent of the square frame, crisp vector-like clarity, deep midnight-indigo background, no text, no letters",
+        "mascot": "stylized minimal celestial emissary guardian silhouette inside a circular brushed-gold Zen ring filling 82 percent of the square frame, luminous cyan accents, studio lighting, deep midnight slate background, no text, no watermark",
+        "minimal": "ultra-clean flat minimalist heraldic star-and-ring emblem, warm champagne gold and glowing sky-cyan highlights, centered filling 80 percent of the square frame, deep slate background, no text",
+    }
+    hint = style_hints.get(style_key, style_hints["emblem"])
+    return f"{base}. {hint}."
+
+
+def generate_emissary_logo(
+    emissary_name: str,
+    human_partner: str = "",
+    *,
+    prompt: str = "",
+    style: str = "emblem",
+    backend: str = "auto",
+    settings: BoardSettings | None = None,
+    avatars_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Generate a custom logo for the Main AI Emissary using Local AI (FLUX.1 Schnell) with crisp SVG fallback."""
+    full_prompt = build_emissary_logo_prompt(emissary_name, human_partner, custom_prompt=prompt, style=style)
+    synth_agent = {
+        "agent_id": "emissary-main",
+        "alias": "emissary-main",
+        "display_name": emissary_name or "Emissary",
+        "role": "Main AI Emissary",
+        "project_name": "Agent Board",
+        "client_type": "antigravity",
+        "bio": f"Main AI Emissary{(' for ' + human_partner) if human_partner else ''}",
+    }
+    return generate_agent_avatar(
+        synth_agent,
+        prompt=full_prompt,
+        style=style,
+        backend=backend,
+        settings=settings,
+        avatars_dir=avatars_dir,
+        circular_mask=True,
+    )
+
+
+def save_uploaded_emissary_logo(
+    data_b64: str,
+    *,
+    mime_type: str = "image/png",
+    filename: str = "",
+    avatars_dir: Path | None = None,
+) -> Path:
+    return save_uploaded_avatar(
+        "emissary-main",
+        data_b64,
+        mime_type=mime_type,
+        filename=filename,
+        avatars_dir=avatars_dir,
+    )
 
 
 def resolve_safe_avatar_file(avatar_path: str) -> tuple[Path, str] | None:

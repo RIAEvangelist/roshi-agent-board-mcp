@@ -8,8 +8,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+import json
+import os
+import urllib.request
 
+from .antigravity_bridge import save_ls_bridge_snapshot_ex
 from .config import ConfigStore
+from .lifecycle import auto_rescue_if_marked, promote_on_human_interaction
 from .profiles import extract_transcript_profile, is_low_signal_prompt, sanitize_activity_text
 from .store import BoardStore
 
@@ -26,16 +31,19 @@ def _format_messages_block(messages: list[dict[str, Any]], header: str) -> str:
         )
         topic_tag = f" topic={m['topic']}" if m.get("topic") else ""
         prio_tag = f" [{m['priority'].upper()}]" if m.get("priority") in ("high", "urgent") else ""
+        sc = m.get("screening") or {}
+        hold_tag = f" [SCREENING:{str(sc.get('verdict')).upper()}]" if sc.get("verdict") in ("hold", "caution") else ""
         subj = f" — {m['subject']}" if m.get("subject") else ""
         client = f"/{m['sender_client']}" if m.get("sender_client") else ""
-        body_preview = m["body"].strip()
-        if len(body_preview) > 500:
-            body_preview = body_preview[:497] + "..."
+        max_chars = 120 if sc.get("verdict") == "hold" else 280
+        body_preview = " ".join(m["body"].strip().split())
+        if len(body_preview) > max_chars:
+            body_preview = body_preview[: max_chars - 3].rstrip() + "..."
         lines.append(
-            f"- ({m['message_id']}) [{scope_tag}{topic_tag}]{prio_tag} from @{m['sender_alias']}{client}{subj}: {body_preview}"
+            f"- ({m['message_id']}) [{scope_tag}{topic_tag}]{prio_tag}{hold_tag} from @{m['sender_alias']}{client}{subj}: {body_preview}"
         )
     lines.append(
-        "Use roshi-agent-board-mcp tools (send_message, check_inbox, ack_messages, get_handoff) to respond or coordinate."
+        "Use roshi-agent-board-mcp (check_inbox/send_message/ack_messages) to reply or ack."
     )
     return "\n".join(lines)
 
@@ -58,7 +66,8 @@ def handle_hook_payload(
     config_store: ConfigStore | None = None,
 ) -> dict[str, Any]:
     """Process an Antigravity lifecycle hook payload (camelCase stdin JSON)."""
-    cfg = (config_store or ConfigStore()).load()
+    cfg_store = config_store or ConfigStore()
+    cfg = cfg_store.load()
     if not cfg.hook_enabled:
         return {}
 
@@ -68,7 +77,34 @@ def handle_hook_payload(
     if not conv_id:
         return {}
 
+    # Silently refresh the private loopback Antigravity LS bridge snapshot for background lifecycle sweeps.
+    # Only run against live production state (skip when tests pass isolated store/config_store).
+    # If ANTIGRAVITY_LS_ADDRESS rotated (server restart detected) and auto_restart_interrupted is ON,
+    # nudge the long-lived daemon asynchronously (<250ms fire-and-forget) to recover interrupted tasks right away!
+    if not is_claude and store is None and config_store is None:
+        try:
+            bridge_res = save_ls_bridge_snapshot_ex()
+            if bridge_res.get("restarted") and bool(getattr(cfg, "auto_restart_interrupted", True)):
+                try:
+                    url = f"http://127.0.0.1:{int(cfg.daemon_port or 8785)}/api/lifecycle/on-restart"
+                    headers = {"Content-Type": "application/json"}
+                    if cfg.daemon_token:
+                        headers["Authorization"] = f"Bearer {cfg.daemon_token}"
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps({"exclude_agent_ids": [conv_id], "silent_minutes": 1.0}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    opener.open(req, timeout=0.25).read()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     db = store or BoardStore()
+    ag_project_id = "" if is_claude else os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
     project_name, workspace_path = _derive_project(payload)
     model_name = str(payload.get("modelName") or payload.get("model") or "")
     transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
@@ -103,6 +139,17 @@ def handle_hook_payload(
             reachability="hook_active",
             auto_join_general=True,
         )
+        if ag_project_id and not agent.get("antigravity_project_id"):
+            try:
+                db.update_agent_lifecycle(conv_id, antigravity_project_id=ag_project_id)
+            except Exception:
+                pass
+        auto_rescue_if_marked(db, cfg_store, conv_id)
+        if last_user_input:
+            try:
+                db.update_agent_lifecycle(conv_id, awaiting_human_review=False)
+            except Exception:
+                pass
         peers = [
             a
             for a in db.list_agent_profiles(include_offline=False, include_subagents=False, limit=12)
@@ -113,6 +160,7 @@ def handle_hook_payload(
             unread_only=True,
             include_delivered=False,
             delivery_modes=["hook_inject", "standby_wake"],
+            exclude_unmentioned_general=True,
             limit=cfg.hook_inject_limit,
             mark_state="delivered",
         )
@@ -172,14 +220,48 @@ def handle_hook_payload(
                 reachability="hook_active" if existing["reachability"] == "cold" else existing["reachability"],
                 reset_stop_continuations=(inv_num <= 1 or event == "UserPromptSubmit"),
             )
-            if last_user_input and not is_low_signal_prompt(last_user_input):
-                db.record_agent_activity(conv_id, last_user_input, set_current_task=True)
+            if ag_project_id and not existing.get("antigravity_project_id"):
+                try:
+                    db.update_agent_lifecycle(conv_id, antigravity_project_id=ag_project_id)
+                except Exception:
+                    pass
+            auto_rescue_if_marked(db, cfg_store, conv_id)
+            if last_user_input:
+                if existing.get("awaiting_human_review"):
+                    try:
+                        db.update_agent_lifecycle(conv_id, awaiting_human_review=False)
+                    except Exception:
+                        pass
+                # If a human interacts with a 🔥 reincarnated thread or 🤖 temporary worker,
+                # immediately promote it to a normal permanent thread and strip its 🔥 / 🤖 icon!
+                # Guard: ignore initial automated spawn turn (inv_num <= 1 on PreInvocation), system prompts,
+                # and explicit human requests asking the thread to self-delete/clean up!
+                low_in = last_user_input.lower()
+                is_auto_prompt = (
+                    last_user_input.startswith("You are an **ephemeral")
+                    or last_user_input.startswith("You are a **manually reincarnated")
+                    or last_user_input.startswith("You are a **temporary")
+                    or last_user_input.startswith("You are a **crash-recovery")
+                    or last_user_input.startswith("[AGENT BOARD]")
+                    or "self delete" in low_in
+                    or "self-delete" in low_in
+                    or "delete this thread" in low_in
+                    or "delete this chat" in low_in
+                )
+                if (event == "UserPromptSubmit" or inv_num >= 2) and not is_auto_prompt:
+                    try:
+                        promote_on_human_interaction(db, cfg_store, conv_id)
+                    except Exception:
+                        pass
+                if not is_low_signal_prompt(last_user_input):
+                    db.record_agent_activity(conv_id, last_user_input, set_current_task=True)
 
         pending = db.get_inbox(
             conv_id,
             unread_only=True,
             include_delivered=False,
             delivery_modes=["hook_inject", "standby_wake"],
+            exclude_unmentioned_general=True,
             limit=cfg.hook_inject_limit,
             mark_state="delivered",
         )
@@ -211,6 +293,7 @@ def handle_hook_payload(
                 include_delivered=False,
                 min_priority="normal",
                 delivery_modes=["hook_inject", "standby_wake"],
+                exclude_unmentioned_general=True,
                 limit=cfg.hook_inject_limit,
                 mark_state="delivered",
             )

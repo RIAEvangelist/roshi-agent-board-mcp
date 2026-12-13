@@ -19,7 +19,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .config import get_state_dir
+from .config import ConfigStore, get_state_dir
+from .spellwire_sync import (
+    discover_local_spellwire_repos,
+    export_spellwire_repo,
+    import_spellwire_repo,
+    is_spellwire_repo,
+)
 from .store import BoardStore, normalize_channel, utc_now
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -171,6 +177,8 @@ def add_git_board(
 
 
 def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> dict[str, Any]:
+    if is_spellwire_repo(repo_path):
+        return import_spellwire_repo(store, repo_path, board_name)
     board_dir = repo_path / "board"
     counts = {"agents": 0, "channels": 0, "messages": 0, "tasks": 0, "handoffs": 0, "resources": 0}
     if not board_dir.exists():
@@ -351,6 +359,16 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
 
 
 def _export_to_repo(store: BoardStore, repo_path: Path, board: dict[str, Any]) -> dict[str, Any]:
+    if is_spellwire_repo(repo_path):
+        cfg = ConfigStore().load()
+        return export_spellwire_repo(
+            store,
+            repo_path,
+            board,
+            scan_secrets_fn=scan_for_secrets,
+            emissary_name=cfg.emissary_name or "Kit",
+            human_partner=cfg.emissary_human_partner or "Roshi",
+        )
     board_name = board["board_name"]
     channels = board.get("channels") or []
     _ensure_board_skeleton(repo_path, board_name, board.get("visibility") or "private")
@@ -501,14 +519,17 @@ def sync_git_board(
 
     # --- PUSH PHASE ---
     if dir_mode in ("push", "both"):
+        is_sw = is_spellwire_repo(repo_path)
+        stage_dir = "wire" if is_sw else "board"
+        result["ledger_format"] = "spellwire_v3" if is_sw else "roshi_v1"
         exp = _export_to_repo(store, repo_path, board)
         result["pushed"] = exp["exported"]
         result["blocked_secrets"] = exp["blocked_secrets"]
 
-        status = _run_git(repo_path, ["status", "--porcelain", "--", "board"])
+        status = _run_git(repo_path, ["status", "--porcelain", "--", stage_dir])
         if status.stdout.strip():
             _ensure_git_identity(repo_path)
-            _run_git(repo_path, ["add", "--", "board"], check=True)
+            _run_git(repo_path, ["add", "--", stage_dir], check=True)
             msg_count = exp["exported"]["messages"]
             summary = f"agent-board({socket.gethostname()}): sync {board['board_name']} (+{msg_count} msg)"
             cm = _run_git(repo_path, ["commit", "-m", summary])

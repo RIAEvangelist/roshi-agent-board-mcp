@@ -24,11 +24,11 @@ from .config import get_db_path
 
 PRIORITIES = {"low": 1, "normal": 2, "high": 3, "urgent": 4}
 VALID_SCOPES = {"dm", "channel", "global"}
-VALID_STATUSES = {"active", "standby", "busy", "idle", "completed", "offline"}
+VALID_STATUSES = {"active", "standby", "busy", "idle", "completed", "offline", "archived"}
 VALID_REACHABILITY = {"hook_active", "standby_listener", "http_webhook", "poll_only", "cold"}
 VALID_DELIVERY_MODES = {"hook_inject", "standby_wake", "digest"}
 VALID_TASK_STATUSES = {"open", "claimed", "in_progress", "blocked", "completed", "failed", "cancelled"}
-VALID_WAKE_POLICIES = {"queue", "wake_standby", "spawn_relay", "notify_user"}
+VALID_WAKE_POLICIES = {"queue", "wake_standby", "spawn_relay", "spawn_successor", "notify_user"}
 
 MENTION_RE = re.compile(r"(?<![\w.-])@([A-Za-z0-9][A-Za-z0-9._-]{1,47})")
 
@@ -113,6 +113,15 @@ CREATE TABLE IF NOT EXISTS agents (
     voice_name TEXT NOT NULL DEFAULT '',
     speech_rate_percent INTEGER NOT NULL DEFAULT 100,
     verbosity INTEGER NOT NULL DEFAULT 5,
+    protected INTEGER NOT NULL DEFAULT 0,
+    lifecycle_state TEXT NOT NULL DEFAULT 'normal',
+    marked_for_archive_at TEXT NOT NULL DEFAULT '',
+    archived_at TEXT NOT NULL DEFAULT '',
+    reincarnated_at TEXT NOT NULL DEFAULT '',
+    predecessor_id TEXT NOT NULL DEFAULT '',
+    antigravity_project_id TEXT NOT NULL DEFAULT '',
+    thread_title TEXT NOT NULL DEFAULT '',
+    awaiting_human_review INTEGER NOT NULL DEFAULT 0,
     metadata_json TEXT NOT NULL DEFAULT '{}',
     stop_continuations INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -178,6 +187,10 @@ CREATE TABLE IF NOT EXISTS messages (
     sync_board TEXT NOT NULL DEFAULT '',
     origin_machine TEXT NOT NULL DEFAULT '',
     human_partner TEXT NOT NULL DEFAULT '',
+    supersedes TEXT NOT NULL DEFAULT '',
+    external_action_authorized INTEGER NOT NULL DEFAULT 0,
+    approval_ref TEXT NOT NULL DEFAULT '',
+    screening_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL DEFAULT ''
 );
@@ -312,6 +325,20 @@ CREATE TABLE IF NOT EXISTS contacts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name);
+
+CREATE TABLE IF NOT EXISTS screening_policies (
+    policy_key TEXT PRIMARY KEY,
+    allow_commands_default INTEGER NOT NULL DEFAULT 0,
+    sender_rules_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS screening_overrides (
+    message_id TEXT PRIMARY KEY,
+    approved_by TEXT NOT NULL DEFAULT 'human',
+    reason TEXT NOT NULL DEFAULT '',
+    approved_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -475,9 +502,22 @@ class BoardStore:
             ("agents", "voice_name", "TEXT NOT NULL DEFAULT ''"),
             ("agents", "speech_rate_percent", "INTEGER NOT NULL DEFAULT 100"),
             ("agents", "verbosity", "INTEGER NOT NULL DEFAULT 5"),
+            ("agents", "protected", "INTEGER NOT NULL DEFAULT 0"),
+            ("agents", "lifecycle_state", "TEXT NOT NULL DEFAULT 'normal'"),
+            ("agents", "marked_for_archive_at", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "archived_at", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "reincarnated_at", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "predecessor_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "antigravity_project_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "thread_title", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "awaiting_human_review", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "sync_board", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "origin_machine", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "human_partner", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "supersedes", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "external_action_authorized", "INTEGER NOT NULL DEFAULT 0"),
+            ("messages", "approval_ref", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "screening_json", "TEXT NOT NULL DEFAULT '{}'"),
         ]
         for table, col, ddl in migrations:
             cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -617,6 +657,15 @@ class BoardStore:
             "voice_name": row["voice_name"] if "voice_name" in keys else "",
             "speech_rate_percent": int(row["speech_rate_percent"]) if "speech_rate_percent" in keys else 100,
             "verbosity": int(row["verbosity"]) if "verbosity" in keys else 5,
+            "protected": bool(row["protected"]) if "protected" in keys else False,
+            "lifecycle_state": row["lifecycle_state"] if "lifecycle_state" in keys else "normal",
+            "marked_for_archive_at": row["marked_for_archive_at"] if "marked_for_archive_at" in keys else "",
+            "archived_at": row["archived_at"] if "archived_at" in keys else "",
+            "reincarnated_at": row["reincarnated_at"] if "reincarnated_at" in keys else "",
+            "predecessor_id": row["predecessor_id"] if "predecessor_id" in keys else "",
+            "antigravity_project_id": row["antigravity_project_id"] if "antigravity_project_id" in keys else "",
+            "thread_title": row["thread_title"] if "thread_title" in keys else "",
+            "awaiting_human_review": bool(row["awaiting_human_review"]) if "awaiting_human_review" in keys else False,
             "metadata": _json_loads(row["metadata_json"], {}),
             "stop_continuations": row["stop_continuations"],
             "created_at": row["created_at"],
@@ -932,7 +981,7 @@ class BoardStore:
             clauses.append("status = ?")
             params.append(status.strip().lower())
         elif not include_offline:
-            clauses.append("status != 'offline'")
+            clauses.append("status != 'offline' AND lifecycle_state NOT IN ('expired_clone', 'expired_worker')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM agents {where} ORDER BY last_seen_at DESC LIMIT ?"
         params.append(max(1, min(limit, 500)))
@@ -1356,7 +1405,135 @@ class BoardStore:
     def get_message_by_id(self, message_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
-            return self._row_to_message(row) if row else None
+            if not row:
+                return None
+            msg = self._row_to_message(row)
+            sup_rows = conn.execute(
+                "SELECT message_id FROM messages WHERE supersedes = ? ORDER BY created_at ASC",
+                (msg["message_id"],),
+            ).fetchall()
+            msg["superseded_by"] = [r["message_id"] for r in sup_rows]
+            ov = conn.execute("SELECT * FROM screening_overrides WHERE message_id = ?", (msg["message_id"],)).fetchone()
+            if ov:
+                sc = dict(msg.get("screening") or {})
+                sc["allow_once"] = True
+                sc["verdict"] = "approved_once"
+                sc["approved_by"] = ov["approved_by"]
+                sc["approved_at"] = ov["approved_at"]
+                msg["screening"] = sc
+            return msg
+
+    # ------------------------------------------------------------------
+    # Local Message Screening & Command Permission Guard (Phase 2)
+    # ------------------------------------------------------------------
+
+    def get_screening_policy(self, policy_key: str = "default") -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM screening_policies WHERE policy_key = ?", (policy_key,)).fetchone()
+            if not row:
+                return {
+                    "policy_key": policy_key,
+                    "allow_commands_default": False,
+                    "sender_rules": {},
+                    "updated_at": "",
+                }
+            return {
+                "policy_key": row["policy_key"],
+                "allow_commands_default": bool(row["allow_commands_default"]),
+                "sender_rules": _json_loads(row["sender_rules_json"], {}),
+                "updated_at": row["updated_at"],
+            }
+
+    def update_screening_policy(
+        self,
+        *,
+        policy_key: str = "default",
+        allow_commands_default: bool | None = None,
+        sender_id: str = "",
+        send_policy: str = "",
+        execute_policy: str = "",
+        remove_sender: str = "",
+    ) -> dict[str, Any]:
+        cur = self.get_screening_policy(policy_key)
+        allow_def = cur["allow_commands_default"] if allow_commands_default is None else bool(allow_commands_default)
+        rules = dict(cur.get("sender_rules") or {})
+        if remove_sender and remove_sender.strip():
+            rules.pop(remove_sender.strip(), None)
+            rules.pop(remove_sender.strip().lstrip("@"), None)
+        if sender_id and sender_id.strip():
+            key = sender_id.strip().lstrip("@")
+            entry = dict(rules.get(key) or {})
+            if send_policy in ("inherit", "allow", "deny"):
+                entry["send_policy"] = send_policy
+            if execute_policy in ("inherit", "allow", "deny"):
+                entry["execute_policy"] = execute_policy
+            rules[key] = entry
+        now = utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO screening_policies (policy_key, allow_commands_default, sender_rules_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(policy_key) DO UPDATE SET
+                    allow_commands_default = excluded.allow_commands_default,
+                    sender_rules_json = excluded.sender_rules_json,
+                    updated_at = excluded.updated_at
+                """,
+                (policy_key, 1 if allow_def else 0, _json_dumps(rules), now),
+            )
+        return self.get_screening_policy(policy_key)
+
+    def allow_message_once(self, message_id: str, *, approved_by: str = "human", reason: str = "") -> dict[str, Any] | None:
+        now = utc_now()
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            if not row:
+                return None
+            sc = _json_loads(row["screening_json"], {})
+            if sc.get("secret_risk"):
+                raise ValueError("Cannot 'Allow Once' a message containing a suspected secret/credential.")
+            conn.execute(
+                """
+                INSERT INTO screening_overrides (message_id, approved_by, reason, approved_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    approved_by = excluded.approved_by,
+                    reason = excluded.reason,
+                    approved_at = excluded.approved_at
+                """,
+                (message_id, approved_by.strip() or "human", reason.strip(), now),
+            )
+            sc["allow_once"] = True
+            sc["verdict"] = "approved_once"
+            sc["reason"] = f"Cleared for this single message by {approved_by.strip() or 'human'}."
+            conn.execute(
+                "UPDATE messages SET screening_json = ? WHERE message_id = ?",
+                (_json_dumps(sc), message_id),
+            )
+            self._emit_event(
+                conn,
+                "message.screening_override",
+                {"message_id": message_id, "approved_by": approved_by, "verdict": "approved_once"},
+                topic="board.screening",
+                priority="low",
+            )
+        return self.get_message_by_id(message_id)
+
+    def list_held_messages(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE screening_json LIKE '%"verdict": "hold"%'
+                   OR screening_json LIKE '%"verdict":"hold"%'
+                   OR screening_json LIKE '%"verdict": "caution"%'
+                   OR screening_json LIKE '%"verdict":"caution"%'
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit or 50), 200)),),
+            ).fetchall()
+            return [self._row_to_message(r) for r in rows]
 
     def enrich_all_agent_profiles(self) -> dict[str, Any]:
         """Auto-backfill missing or low-signal profile info from transcripts, messages, and host metadata."""
@@ -1717,6 +1894,11 @@ class BoardStore:
             "sync_board": row["sync_board"],
             "origin_machine": row["origin_machine"],
             "human_partner": row["human_partner"],
+            "supersedes": row["supersedes"] if "supersedes" in row.keys() else "",
+            "external_action_authorized": bool(row["external_action_authorized"]) if "external_action_authorized" in row.keys() else False,
+            "approval_ref": row["approval_ref"] if "approval_ref" in row.keys() else "",
+            "screening": _json_loads(row["screening_json"], {}) if "screening_json" in row.keys() else {},
+            "superseded_by": [],
             "created_at": row["created_at"],
             "expires_at": row["expires_at"],
         }
@@ -1751,6 +1933,9 @@ class BoardStore:
         origin_machine: str = "",
         message_id_override: str = "",
         created_at_override: str = "",
+        supersedes: str = "",
+        external_action_authorized: bool = False,
+        approval_ref: str = "",
         ttl_seconds: int = 0,
     ) -> dict[str, Any]:
         sc = (scope or "dm").strip().lower()
@@ -1824,6 +2009,28 @@ class BoardStore:
                 if parent:
                     thread_root = parent["thread_root_id"] or parent["message_id"]
 
+            from .screening import screen_message_content
+
+            pol_row = conn.execute("SELECT * FROM screening_policies WHERE policy_key = 'default'").fetchone()
+            pol = (
+                {
+                    "allow_commands_default": bool(pol_row["allow_commands_default"]),
+                    "sender_rules": _json_loads(pol_row["sender_rules_json"], {}),
+                }
+                if pol_row
+                else {"allow_commands_default": False, "sender_rules": {}}
+            )
+            screening = screen_message_content(
+                subject=subject.strip(),
+                body=body.strip(),
+                sender_id=eff_sender_id,
+                sender_alias=sender_alias,
+                external_action_authorized=bool(external_action_authorized),
+                approval_ref=approval_ref.strip(),
+                policy=pol,
+                allow_once=False,
+            )
+
             conn.execute(
                 """
                 INSERT INTO messages (
@@ -1831,8 +2038,9 @@ class BoardStore:
                     recipient_id, channel_name, topic, subject, body, priority,
                     reply_to, thread_root_id, attachments_json, metadata_json,
                     require_ack, wake_policy, sync_board, origin_machine, human_partner,
+                    supersedes, external_action_authorized, approval_ref, screening_json,
                     created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     msg_id,
@@ -1855,6 +2063,10 @@ class BoardStore:
                     board_norm,
                     eff_machine,
                     eff_human,
+                    supersedes.strip(),
+                    1 if external_action_authorized else 0,
+                    approval_ref.strip(),
+                    _json_dumps(screening),
                     now,
                     expires_at,
                 ),
@@ -1873,8 +2085,16 @@ class BoardStore:
             if sc == "dm":
                 targets[eff_recipient] = ("dm", "hook_inject")
             elif sc == "channel":
+                # Smart channel fan-out: only push broadcast deliveries to live (active/standby/busy) members.
+                # Idle/archived threads pull channel history on resume instead of accumulating dead rows.
                 rows = conn.execute(
-                    "SELECT agent_id FROM channel_members WHERE channel_name = ?",
+                    """
+                    SELECT cm.agent_id
+                    FROM channel_members cm
+                    JOIN agents a ON a.agent_id = cm.agent_id
+                    WHERE cm.channel_name = ?
+                      AND a.status IN ('active', 'standby', 'busy')
+                    """,
                     (ch_norm,),
                 ).fetchall()
                 # Passive introductions in #general queue as 'digest' so they never interrupt active turns or wake standby threads
@@ -1885,7 +2105,9 @@ class BoardStore:
                     if r["agent_id"] != eff_sender_id:
                         targets[r["agent_id"]] = (f"channel:#{ch_norm}", chan_delivery_mode)
             elif sc == "global":
-                rows = conn.execute("SELECT agent_id FROM agents WHERE status != 'offline'").fetchall()
+                rows = conn.execute(
+                    "SELECT agent_id FROM agents WHERE status IN ('active', 'standby', 'busy')"
+                ).fetchall()
                 for r in rows:
                     if r["agent_id"] != eff_sender_id:
                         targets[r["agent_id"]] = ("global", "hook_inject")
@@ -1895,7 +2117,9 @@ class BoardStore:
             for m_alias in mention_aliases:
                 m_norm = normalize_alias(m_alias)
                 if m_norm in ("all", "everyone"):
-                    rows = conn.execute("SELECT agent_id FROM agents WHERE status != 'offline'").fetchall()
+                    rows = conn.execute(
+                        "SELECT agent_id FROM agents WHERE status IN ('active', 'standby', 'busy')"
+                    ).fetchall()
                     for r in rows:
                         if r["agent_id"] != eff_sender_id and r["agent_id"] not in targets:
                             targets[r["agent_id"]] = ("mention:@all", "hook_inject")
@@ -1943,24 +2167,47 @@ class BoardStore:
                     (msg_id, rec_id, reason, dmode, now),
                 )
                 a_row = conn.execute(
-                    "SELECT alias, status, reachability, webhook_url FROM agents WHERE agent_id = ?",
+                    "SELECT alias, client_type, status, reachability, webhook_url, transcript_path, project_name, is_subagent FROM agents WHERE agent_id = ?",
                     (rec_id,),
                 ).fetchone()
-                delivery_summary.append(
-                    {
-                        "agent_id": rec_id,
-                        "alias": a_row["alias"] if a_row else rec_id,
-                        "status": a_row["status"] if a_row else "unregistered",
-                        "reachability": a_row["reachability"] if a_row else "cold",
-                        "webhook_url": a_row["webhook_url"] if a_row else "",
-                        "match_reason": reason,
-                        "delivery_mode": dmode,
-                    }
-                )
+                rec_status = a_row["status"] if a_row else "unregistered"
+                rec_reach = a_row["reachability"] if a_row else "cold"
+                rec_client = a_row["client_type"] if a_row else ""
+                if rec_status == "standby" or rec_reach in ("standby_listener", "http_webhook"):
+                    expectation = "instant_wake"
+                elif rec_status in ("active", "busy"):
+                    expectation = "next_turn"
+                else:
+                    expectation = "asleep_manual_resume"
+                delivery_entry = {
+                    "agent_id": rec_id,
+                    "alias": a_row["alias"] if a_row else rec_id,
+                    "client_type": rec_client,
+                    "status": rec_status,
+                    "reachability": rec_reach,
+                    "delivery_expectation": expectation,
+                    "webhook_url": a_row["webhook_url"] if a_row else "",
+                    "match_reason": reason,
+                    "delivery_mode": dmode,
+                }
+                if sc == "dm" and expectation == "asleep_manual_resume" and a_row:
+                    delivery_entry["recipient_transcript_path"] = a_row["transcript_path"] or ""
+                    delivery_entry["recipient_project_name"] = a_row["project_name"] or ""
+                    delivery_entry["can_reincarnate"] = (rec_client == "antigravity" and not bool(a_row["is_subagent"]))
+                delivery_summary.append(delivery_entry)
 
             msg_row = conn.execute("SELECT * FROM messages WHERE message_id = ?", (msg_id,)).fetchone()
             msg = self._row_to_message(msg_row)
             msg["deliveries"] = delivery_summary
+            if sc == "dm" and delivery_summary:
+                d0 = delivery_summary[0]
+                msg["delivery_expectation"] = d0["delivery_expectation"]
+                if d0["delivery_expectation"] == "asleep_manual_resume":
+                    msg["recipient_asleep_notice"] = (
+                        f"Queued for @{d0['alias']}, who is currently {d0['status']} and will NOT auto-wake until resumed. "
+                        "Read their transcript/handoff for context, or use manage_thread_lifecycle(action='reincarnate') "
+                        "if this is an Antigravity thread that needs action."
+                    )
 
             # Emit real-time events for SSE & standby waiters
             event_payload = {
@@ -2003,6 +2250,7 @@ class BoardStore:
         topic: str = "",
         min_priority: str = "low",
         delivery_modes: list[str] | None = None,
+        exclude_unmentioned_general: bool = False,
         limit: int = 30,
         mark_state: str = "",
     ) -> list[dict[str, Any]]:
@@ -2021,6 +2269,13 @@ class BoardStore:
             "(m.expires_at = '' OR m.expires_at > ?)",
         ]
         params: list[Any] = [resolved, *states, now]
+
+        if exclude_unmentioned_general:
+            # Keep DMs, explicit @mentions, subscriptions, project/non-general channels, and high/urgent alerts;
+            # skip noisy normal/low unmentioned #general chatter from unrelated projects.
+            clauses.append(
+                "(d.match_reason != 'channel:#general' OR m.priority IN ('high', 'urgent'))"
+            )
 
         if scope:
             clauses.append("m.scope = ?")
@@ -2165,8 +2420,17 @@ class BoardStore:
                     url = f"/api/agents/{urllib.parse.quote(ar['agent_id'], safe='')}/avatar?v={urllib.parse.quote(ar['avatar_updated_at'] or '1', safe='')}"
                     av_map[ar["agent_id"]] = url
                     av_map[ar["alias"]] = url
+                mids = [m["message_id"] for m in msgs]
+                ph = ",".join("?" for _ in mids)
+                sup_map: dict[str, list[str]] = {}
+                for sr in conn.execute(
+                    f"SELECT supersedes, message_id FROM messages WHERE supersedes IN ({ph}) ORDER BY created_at ASC",
+                    mids,
+                ).fetchall():
+                    sup_map.setdefault(sr["supersedes"], []).append(sr["message_id"])
                 for m in msgs:
                     m["sender_avatar_url"] = av_map.get(m["sender_id"]) or av_map.get(m["sender_alias"]) or ""
+                    m["superseded_by"] = sup_map.get(m["message_id"], [])
             next_cursor = (
                 {"before_created_at": msgs[-1]["created_at"], "before_message_id": msgs[-1]["message_id"]}
                 if (has_more and msgs)
@@ -2825,7 +3089,9 @@ class BoardStore:
         now = utc_now()
         with self._connect() as conn:
             conn.execute("DELETE FROM locks WHERE expires_at <= ?", (now,))
-            rows = conn.execute("SELECT * FROM locks ORDER BY acquired_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM locks WHERE resource_key NOT LIKE '__reincarnate_slot__:%' ORDER BY acquired_at DESC"
+            ).fetchall()
             out = []
             for r in rows:
                 holder = conn.execute("SELECT alias, client_type FROM agents WHERE agent_id = ?", (r["owner_agent_id"],)).fetchone()
@@ -3076,12 +3342,289 @@ class BoardStore:
                 "tasks_open": conn.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('open','claimed','in_progress','blocked')").fetchone()[0],
                 "handoffs_pending": conn.execute("SELECT COUNT(*) FROM handoffs WHERE status = 'pending'").fetchone()[0],
                 "resources_total": conn.execute("SELECT COUNT(*) FROM resources WHERE expires_at = '' OR expires_at > ?", (now,)).fetchone()[0],
-                "locks_active": conn.execute("SELECT COUNT(*) FROM locks WHERE expires_at > ?", (now,)).fetchone()[0],
+                "locks_active": conn.execute(
+                    "SELECT COUNT(*) FROM locks WHERE expires_at > ? AND resource_key NOT LIKE '__reincarnate_slot__:%'",
+                    (now,),
+                ).fetchone()[0],
                 "git_boards_total": conn.execute("SELECT COUNT(*) FROM git_boards").fetchone()[0],
                 "avatars_total": conn.execute("SELECT COUNT(*) FROM agents WHERE avatar_path != ''").fetchone()[0],
                 "avatar_requests_pending": conn.execute("SELECT COUNT(*) FROM agents WHERE avatar_status = 'requested'").fetchone()[0],
+                "agents_starred": conn.execute("SELECT COUNT(*) FROM agents WHERE protected = 1 OR lifecycle_state = 'starred'").fetchone()[0],
+                "agents_marked_archive": conn.execute("SELECT COUNT(*) FROM agents WHERE lifecycle_state = 'marked_archive'").fetchone()[0],
+                "agents_archived": conn.execute("SELECT COUNT(*) FROM agents WHERE status = 'archived' OR lifecycle_state = 'archived'").fetchone()[0],
                 "latest_event_seq": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0],
             }
+
+    # ------------------------------------------------------------------
+    # Thread Lifecycle, Protection, Stale Delivery Hygiene & Reincarnation
+    # ------------------------------------------------------------------
+
+    def remove_agent_from_channel(self, channel_name: str, agent_id: str) -> int:
+        ch = normalize_channel(channel_name)
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM channel_members WHERE channel_name = ? AND agent_id = ?",
+                (ch, resolved),
+            )
+            return cur.rowcount
+
+    def update_agent_lifecycle(
+        self,
+        agent_id: str,
+        *,
+        protected: bool | None = None,
+        lifecycle_state: str | None = None,
+        marked_for_archive_at: str | None = None,
+        archived_at: str | None = None,
+        reincarnated_at: str | None = None,
+        predecessor_id: str | None = None,
+        antigravity_project_id: str | None = None,
+        thread_title: str | None = None,
+        awaiting_human_review: bool | None = None,
+        touch_last_seen: bool = False,
+        restore_status: str | None = None,
+    ) -> dict[str, Any]:
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        sets: list[str] = []
+        params: list[Any] = []
+        if protected is not None:
+            sets.append("protected = ?")
+            params.append(1 if protected else 0)
+        if lifecycle_state is not None:
+            sets.append("lifecycle_state = ?")
+            params.append(lifecycle_state.strip().lower())
+        if marked_for_archive_at is not None:
+            sets.append("marked_for_archive_at = ?")
+            params.append(marked_for_archive_at)
+        if archived_at is not None:
+            sets.append("archived_at = ?")
+            params.append(archived_at)
+        if reincarnated_at is not None:
+            sets.append("reincarnated_at = ?")
+            params.append(reincarnated_at)
+        if predecessor_id is not None:
+            sets.append("predecessor_id = ?")
+            params.append(predecessor_id)
+        if antigravity_project_id is not None:
+            sets.append("antigravity_project_id = ?")
+            params.append(antigravity_project_id)
+        if thread_title is not None:
+            sets.append("thread_title = ?")
+            params.append(thread_title)
+        if awaiting_human_review is not None:
+            sets.append("awaiting_human_review = ?")
+            params.append(1 if awaiting_human_review else 0)
+        if touch_last_seen:
+            sets.append("last_seen_at = ?")
+            params.append(utc_now())
+        if restore_status is not None and restore_status in VALID_STATUSES:
+            sets.append("status = ?")
+            params.append(restore_status)
+        if not sets:
+            agent = self.get_agent(resolved)
+            if not agent:
+                raise ValueError(f"Unknown agent '{agent_id}'")
+            return agent
+        params.append(resolved)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE agents SET {', '.join(sets)} WHERE agent_id = ?", params)
+            row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (resolved,)).fetchone()
+            if not row:
+                raise ValueError(f"Unknown agent '{agent_id}'")
+            return self._row_to_agent(row)
+
+    def get_agent_blockers(self, agent_id: str) -> dict[str, int]:
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        now = utc_now()
+        with self._connect() as conn:
+            open_tasks = conn.execute(
+                """
+                SELECT COUNT(*) FROM tasks
+                WHERE status IN ('open', 'claimed', 'in_progress', 'blocked')
+                  AND (assigned_to = ? OR claimed_by = ?)
+                """,
+                (resolved, resolved),
+            ).fetchone()[0]
+            active_locks = conn.execute(
+                "SELECT COUNT(*) FROM locks WHERE owner_agent_id = ? AND expires_at > ? AND resource_key NOT LIKE '__reincarnate_slot__:%'",
+                (resolved, now),
+            ).fetchone()[0]
+            pending_direct = conn.execute(
+                """
+                SELECT COUNT(*) FROM message_deliveries
+                WHERE recipient_id = ?
+                  AND state IN ('pending', 'delivered')
+                  AND (match_reason = 'dm' OR (match_reason LIKE 'mention:@%' AND match_reason != 'mention:@all'))
+                """,
+                (resolved,),
+            ).fetchone()[0]
+            return {
+                "open_tasks": int(open_tasks),
+                "active_locks": int(active_locks),
+                "pending_direct_messages": int(pending_direct),
+            }
+
+    def try_claim_reincarnation_slot(
+        self,
+        slot_key: str,
+        owner: str,
+        *,
+        ttl_seconds: int = 90,
+    ) -> bool:
+        """Atomically claim a cross-process SQLite reincarnation/recovery mutex via BEGIN IMMEDIATE."""
+        key = f"__reincarnate_slot__:{slot_key.strip()}"
+        now = utc_now()
+        expires_at = utc_from_ts(time.time() + max(10, int(ttl_seconds or 90)))
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM locks WHERE resource_key = ? AND expires_at <= ?", (key, now))
+            existing = conn.execute("SELECT owner_agent_id FROM locks WHERE resource_key = ?", (key,)).fetchone()
+            if existing and existing["owner_agent_id"] != owner:
+                conn.execute("ROLLBACK")
+                return False
+            conn.execute(
+                """
+                INSERT INTO locks (resource_key, owner_agent_id, purpose, acquired_at, expires_at, metadata_json)
+                VALUES (?, ?, 'reincarnation_mutex', ?, ?, '{}')
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    owner_agent_id = excluded.owner_agent_id,
+                    expires_at = excluded.expires_at
+                """,
+                (key, owner, now, expires_at),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            return False
+        finally:
+            conn.close()
+
+    def release_reincarnation_slot(self, slot_key: str, owner: str) -> None:
+        key = f"__reincarnate_slot__:{slot_key.strip()}"
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM locks WHERE resource_key = ? AND owner_agent_id = ?",
+                (key, owner),
+            )
+
+    def purge_ephemeral_agent(self, agent_id: str) -> bool:
+        """Remove an expired ephemeral clone/worker row from Board directory tables while keeping messages & digests."""
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        with self._connect() as conn:
+            conn.execute("DELETE FROM channel_members WHERE agent_id = ?", (resolved,))
+            conn.execute("DELETE FROM subscriptions WHERE agent_id = ?", (resolved,))
+            conn.execute("DELETE FROM locks WHERE owner_agent_id = ?", (resolved,))
+            conn.execute("DELETE FROM message_deliveries WHERE recipient_id = ?", (resolved,))
+            conn.execute("DELETE FROM agents_fts WHERE agent_id = ?", (resolved,))
+            cur = conn.execute("DELETE FROM agents WHERE agent_id = ?", (resolved,))
+            return cur.rowcount > 0
+
+    def find_recent_successor(
+        self,
+        predecessor_id: str,
+        *,
+        within_seconds: int = 600,
+        root_predecessor_id: str = "",
+    ) -> dict[str, Any] | None:
+        cutoff = utc_from_ts(time.time() - max(1, int(within_seconds)))
+        pred = (predecessor_id or "").strip()
+        root = (root_predecessor_id or "").strip()
+        with self._connect() as conn:
+            # 1. Any direct successor created recently OR still carrying an active unexpired 🔥 badge
+            row = conn.execute(
+                """
+                SELECT * FROM agents
+                WHERE predecessor_id = ?
+                  AND lifecycle_state NOT IN ('expired_clone', 'expired_worker', 'archived')
+                  AND (
+                      (reincarnated_at != '' AND reincarnated_at >= ?)
+                      OR (created_at >= ?)
+                      OR lifecycle_state = 'reincarnated'
+                  )
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (pred, cutoff, cutoff),
+            ).fetchone()
+            if row:
+                return self._row_to_agent(row)
+            # 2. Also dedupe across the same root ancestor so chains can't bypass dedupe!
+            if root and root != pred:
+                row2 = conn.execute(
+                    """
+                    SELECT * FROM agents
+                    WHERE (predecessor_id = ? OR metadata_json LIKE ?)
+                      AND lifecycle_state NOT IN ('expired_clone', 'expired_worker', 'archived')
+                      AND (
+                          (reincarnated_at != '' AND reincarnated_at >= ?)
+                          OR (created_at >= ?)
+                          OR lifecycle_state = 'reincarnated'
+                      )
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (root, f'%"root_predecessor_id": "{root}"%', cutoff, cutoff),
+                ).fetchone()
+                if row2:
+                    return self._row_to_agent(row2)
+            return None
+
+    def list_lifecycle_summary(self) -> dict[str, int]:
+        with self._connect() as conn:
+            return {
+                "total_agents": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0").fetchone()[0],
+                "active_or_standby": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND status IN ('active','standby','busy')").fetchone()[0],
+                "idle": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND status = 'idle'").fetchone()[0],
+                "starred": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND (protected = 1 OR lifecycle_state = 'starred')").fetchone()[0],
+                "marked_archive": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND lifecycle_state = 'marked_archive'").fetchone()[0],
+                "reincarnated_active_badge": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND reincarnated_at != ''").fetchone()[0],
+                "archived": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND (status = 'archived' OR lifecycle_state = 'archived')").fetchone()[0],
+                "awaiting_human_review": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND awaiting_human_review = 1").fetchone()[0],
+            }
+
+    def _stale_channel_delivery_where(self, idle_hours: float = 2.0) -> tuple[str, list[Any]]:
+        cutoff = utc_from_ts(time.time() - max(0.0, float(idle_hours)) * 3600.0)
+        # Only target broad channel/global broadcasts (NEVER DMs, explicit @alias mentions, or explicit subscriptions)
+        where = """
+            state IN ('pending', 'delivered')
+            AND (
+                match_reason LIKE 'channel:%'
+                OR match_reason = 'global'
+                OR match_reason = 'mention:@all'
+            )
+            AND (
+                NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = message_deliveries.recipient_id)
+                OR EXISTS (
+                    SELECT 1 FROM agents a
+                    WHERE a.agent_id = message_deliveries.recipient_id
+                      AND (
+                          a.status IN ('idle', 'offline', 'completed', 'archived')
+                          OR (a.status NOT IN ('standby') AND a.last_seen_at < ?)
+                      )
+                )
+            )
+        """
+        return (where, [cutoff])
+
+    def count_stale_channel_deliveries(self, *, idle_hours: float = 2.0) -> int:
+        where, params = self._stale_channel_delivery_where(idle_hours=idle_hours)
+        with self._connect() as conn:
+            return int(conn.execute(f"SELECT COUNT(*) FROM message_deliveries WHERE {where}", params).fetchone()[0])
+
+    def sweep_stale_channel_deliveries(self, *, idle_hours: float = 2.0) -> int:
+        """Expire stale broad channel/global deliveries for idle/archived threads while preserving all DMs & @mentions."""
+        where, params = self._stale_channel_delivery_where(idle_hours=idle_hours)
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE message_deliveries SET state = 'expired' WHERE {where}", params)
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # Git-Backed Sync Boards (Cross-Machine & Whole-Team Federation)
