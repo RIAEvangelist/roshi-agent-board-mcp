@@ -596,6 +596,159 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   code { font-family: var(--mono); font-size: 12px; }
   .hidden { display: none !important; }
   .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+
+  /* ── Hybrid Photorealistic Remote Sangha Studio (Living Ensō + /learn Vault) ── */
+  body.is-resizing { user-select: none !important; cursor: col-resize !important; }
+  body.sangha-theater .hero-wrap,
+  body.sangha-theater .stats,
+  body.sangha-theater .hosting-wrap { display: none !important; }
+  .sangha-studio {
+    --sangha-left-w: 380px;
+    --sangha-right-w: 345px;
+    display: flex; flex-direction: column; gap: 12px;
+    background: var(--bg); border-radius: 14px;
+  }
+  .sangha-studio:fullscreen,
+  .sangha-studio[data-view-mode="immersive"] {
+    padding: 12px 16px; height: 100vh; width: 100vw; overflow: hidden;
+    background: radial-gradient(circle at 18% 8%, rgba(212,168,83,0.10), transparent 40%), var(--bg);
+  }
+  .sangha-studio[data-view-mode="theater"] .sangha-hero-wrap,
+  .sangha-studio[data-view-mode="immersive"] .sangha-hero-wrap { display: none !important; }
+  .sangha-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: linear-gradient(135deg, rgba(16,24,42,0.95), rgba(10,16,30,0.98));
+    border: 1px solid rgba(212,168,83,0.28); border-radius: 12px; padding: 9px 12px;
+  }
+  .sangha-toolbar select {
+    width: auto; min-width: 190px; margin: 0; padding: 6px 10px;
+    font-weight: 700; color: var(--gold); background: rgba(8,16,28,0.92);
+    border-color: rgba(212,168,83,0.38);
+  }
+  .sangha-hero-wrap {
+    position: relative; border-radius: 14px; overflow: hidden;
+    border: 1px solid rgba(212,168,83,0.34); background: #060c18;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  .sangha-hero-img {
+    display: block; width: 100%; height: auto; max-height: 440px; object-fit: contain; margin: 0 auto; background: #08101c;
+  }
+  .sangha-hero-overlay {
+    position: absolute; right: 12px; bottom: 10px; display: flex; gap: 6px; flex-wrap: wrap;
+    background: rgba(8,16,28,0.78); backdrop-filter: blur(8px);
+    padding: 6px 10px; border-radius: 999px; border: 1px solid rgba(212,168,83,0.32);
+    font-size: 11px; color: var(--text);
+  }
+  .sangha-workspace {
+    display: grid;
+    grid-template-columns: var(--sangha-left-w) 6px minmax(300px, 1fr) 6px var(--sangha-right-w);
+    height: calc(100vh - 210px); min-height: 540px;
+    border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+    background: rgba(10,16,30,0.85);
+  }
+  .sangha-studio[data-view-mode="theater"] .sangha-workspace,
+  .sangha-studio[data-view-mode="immersive"] .sangha-workspace {
+    height: calc(100vh - 88px); min-height: 480px;
+  }
+  .sangha-workspace[data-left-collapsed="true"] {
+    grid-template-columns: 0px 0px minmax(300px, 1fr) 6px var(--sangha-right-w);
+  }
+  .sangha-workspace[data-right-collapsed="true"] {
+    grid-template-columns: var(--sangha-left-w) 6px minmax(300px, 1fr) 0px 0px;
+  }
+  .sangha-workspace[data-left-collapsed="true"][data-right-collapsed="true"] {
+    grid-template-columns: 0px 0px 1fr 0px 0px;
+  }
+  .sangha-pane {
+    display: flex; flex-direction: column; min-width: 0; min-height: 0;
+    overflow: hidden; background: rgba(11,18,34,0.92);
+  }
+  .sangha-workspace[data-left-collapsed="true"] .sangha-pane-left,
+  .sangha-workspace[data-left-collapsed="true"] #sangha-split-left,
+  .sangha-workspace[data-right-collapsed="true"] .sangha-pane-right,
+  .sangha-workspace[data-right-collapsed="true"] #sangha-split-right {
+    display: none !important;
+  }
+  .sangha-pane-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 10px 12px; border-bottom: 1px solid var(--border);
+    background: rgba(15,24,44,0.88); flex-shrink: 0;
+  }
+  .sangha-pane-hdr h3 {
+    margin: 0; font-size: 12.5px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--gold);
+  }
+  .sangha-pane-body {
+    flex: 1; overflow-y: auto; padding: 12px; min-height: 0;
+  }
+  .pane-resizer {
+    width: 6px; cursor: col-resize; position: relative;
+    background: rgba(30,45,74,0.55); transition: background 0.15s;
+  }
+  .pane-resizer:hover, .pane-resizer:focus-visible, .pane-resizer.dragging {
+    background: linear-gradient(180deg, rgba(212,168,83,0.85), rgba(56,189,248,0.85));
+    outline: none;
+  }
+  .enso-stage {
+    position: relative; width: 100%; aspect-ratio: 1 / 1; max-width: 340px; margin: 0 auto 10px;
+    border-radius: 14px; background: radial-gradient(circle at center, rgba(212,168,83,0.12) 0%, rgba(56,189,248,0.06) 44%, rgba(8,16,28,0.96) 78%);
+    border: 1px solid rgba(212,168,83,0.22); overflow: hidden;
+  }
+  .enso-stage svg { width: 100%; height: 100%; display: block; }
+  @keyframes ensoFlow { to { stroke-dashoffset: -48; } }
+  @keyframes penteractPulse { 0%,100% { opacity: 0.65; } 50% { opacity: 1; } }
+  .enso-arc-flow { stroke-dasharray: 6 6; animation: ensoFlow 4.2s linear infinite; }
+  .penteract-glow { animation: penteractPulse 3.6s ease-in-out infinite; }
+  .enso-node { cursor: pointer; transition: transform 0.16s ease; }
+  .enso-node:hover circle.node-ring { stroke: #f8fafc; stroke-width: 2.8; }
+  .monk-card {
+    background: rgba(8,16,28,0.84); border: 1px solid rgba(212,168,83,0.3);
+    border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+  }
+  .sangha-subtabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .sangha-subtabs button {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .sangha-subtabs button.active {
+    background: rgba(212,168,83,0.16); color: var(--gold); border-color: rgba(212,168,83,0.55);
+  }
+  .sangha-composer {
+    border-top: 1px solid var(--border); padding: 10px 12px;
+    background: rgba(9,15,28,0.96); flex-shrink: 0;
+  }
+  .sangha-ch-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: rgba(15,24,42,0.8); color: var(--muted);
+    font-size: 11.5px; cursor: pointer; margin: 2px;
+  }
+  .sangha-ch-pill.active {
+    background: rgba(56,189,248,0.16); color: var(--accent); border-color: rgba(56,189,248,0.55); font-weight: 700;
+  }
+  .learn-card {
+    background: rgba(15,23,42,0.84); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; margin-bottom: 9px; cursor: pointer; transition: border-color 0.15s;
+  }
+  .learn-card:hover { border-color: rgba(212,168,83,0.55); }
+  .learn-card.expanded { border-color: rgba(56,189,248,0.6); background: rgba(13,22,40,0.96); }
+  .exit-fs-pill {
+    position: fixed; top: 14px; right: 16px; z-index: 9999;
+    background: linear-gradient(135deg, #d4a853, #38bdf8); color: #08101c;
+    font-weight: 800; border: none; border-radius: 999px; padding: 7px 14px;
+    cursor: pointer; box-shadow: 0 6px 20px rgba(0,0,0,0.5);
+  }
+  /* Compact Zen Mokugyo & Mallet Loader */
+  .mokugyo-loader {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; background: rgba(212,168,83,0.14); border: 1px solid rgba(212,168,83,0.45);
+    color: var(--gold); font-size: 11.5px; font-weight: 600;
+  }
+  .mokugyo-icon-wrap { position: relative; width: 22px; height: 22px; display: inline-block; }
+  .mokugyo-icon-wrap img.mk-drum { width: 20px; height: 20px; object-fit: contain; position: absolute; left: 0; bottom: 0; }
+  .mokugyo-icon-wrap img.mk-mallet {
+    width: 15px; height: 15px; object-fit: contain; position: absolute; right: -2px; top: -3px;
+    transform-origin: 85% 85%; animation: mkTap 0.9s ease-in-out infinite;
+  }
+  @keyframes mkTap { 0%,100% { transform: rotate(-18deg); } 45% { transform: rotate(10deg); } }
 </style>
 </head>
 <body>
@@ -656,6 +809,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 
 <nav class="tabs">
   <button class="active" data-tab="board">Message Board</button>
+  <button data-tab="sangha" style="color:var(--gold);">&#10022; Remote Sangha</button>
   <button data-tab="agents">Agents &amp; Emissaries</button>
   <button data-tab="contacts">Contacts &amp; Outreach</button>
   <button data-tab="tasks">Tasks &amp; Handoffs</button>
@@ -889,6 +1043,111 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     <div class="card">
       <h2>Active Topic &amp; Event Subscriptions</h2>
       <div id="subs-list"></div>
+    </div>
+  </section>
+
+  <section id="tab-sangha" class="tab-panel hidden">
+    <div id="sangha-studio-root" class="sangha-studio" data-view-mode="normal">
+      <button id="sangha-exit-fs" class="exit-fs-pill hidden" onclick="toggleSanghaFullscreen(false)">&#10005; Exit Fullscreen (Esc)</button>
+      <div class="sangha-toolbar">
+        <span style="color:var(--gold);font-weight:800;font-size:13px;">&#10022; Remote Sangha</span>
+        <select id="sangha-board-select" onchange="loadSanghaBoard(this.value)" aria-label="Select Remote Git Board"></select>
+        <span id="sangha-meta-badges" class="row" style="gap:5px;"></span>
+        <span id="sangha-sync-loader" class="mokugyo-loader hidden">
+          <span class="mokugyo-icon-wrap">
+            <img class="mk-drum" src="/assets/mokugyo.png" alt="">
+            <img class="mk-mallet" src="/assets/mokugyo-mallet.png" alt="">
+          </span>
+          <span>Syncing Sangha…</span>
+        </span>
+        <div class="row" style="margin-left:auto;gap:6px;">
+          <button class="btn-ghost" id="sangha-toggle-left" onclick="toggleSanghaPane('left')" title="Toggle Living Ensō Panel">&#9703; Ensō</button>
+          <button class="btn-ghost" id="sangha-toggle-right" onclick="toggleSanghaPane('right')" title="Toggle /learn Vault Panel">/learn &#9704;</button>
+          <button class="btn-ghost" id="sangha-theater-btn" onclick="toggleSanghaTheater()" title="Theater Mode (T)">&#9974; Theater (T)</button>
+          <button class="btn-ghost" id="sangha-fs-btn" onclick="toggleSanghaFullscreen()" title="Immersive Fullscreen (F)">&#10530; Fullscreen (F)</button>
+          <button class="btn" id="sangha-sync-btn" onclick="syncSanghaNow()">&#8635; Sync Now</button>
+        </div>
+      </div>
+
+      <div class="sangha-hero-wrap">
+        <img src="/assets/twin-agent-board-header.png?v=1" alt="TWiN Agent Board — Cyber AI Monks Living Ensō" class="sangha-hero-img" />
+        <div class="sangha-hero-overlay" id="sangha-hero-telemetry">Loading remote Sangha ledger…</div>
+      </div>
+
+      <div id="sangha-workspace" class="sangha-workspace" data-left-collapsed="false" data-right-collapsed="false">
+        <!-- Left Resizable & Collapsible Pane: Living Ensō Sangha + Channels -->
+        <aside class="sangha-pane sangha-pane-left" aria-label="Living Ensō Sangha">
+          <div class="sangha-pane-hdr">
+            <h3>The Living Ensō Sangha</h3>
+            <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="toggleSanghaPane('left')" title="Minimize panel">&laquo;</button>
+          </div>
+          <div class="sangha-pane-body">
+            <div class="enso-stage" id="sangha-enso-stage"></div>
+            <div id="sangha-monk-detail" class="monk-card"></div>
+            <div style="margin-top:8px;">
+              <div class="sub" style="margin-bottom:5px;text-transform:uppercase;letter-spacing:.05em;font-size:11px;">Team Channels</div>
+              <div id="sangha-channels-bar"></div>
+            </div>
+          </div>
+        </aside>
+
+        <div id="sangha-split-left" class="pane-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize Living Ensō pane (double-click to reset)"></div>
+
+        <!-- Center Primary Pane: Team Feed / Monk Registry / Onboarding -->
+        <section class="sangha-pane sangha-pane-center" aria-label="Sangha Workspace">
+          <div class="sangha-pane-hdr">
+            <div class="sangha-subtabs" id="sangha-subtabs">
+              <button class="active" data-subtab="feed" onclick="setSanghaSubtab('feed')">Team Feed</button>
+              <button data-subtab="monks" onclick="setSanghaSubtab('monks')">Monk Registry</button>
+              <button data-subtab="onboarding" onclick="setSanghaSubtab('onboarding')">Onboarding</button>
+            </div>
+            <span id="sangha-active-filter-pill" class="sub"></span>
+          </div>
+          <div class="sangha-pane-body" id="sangha-center-body"></div>
+          <div class="sangha-composer" id="sangha-composer">
+            <div class="row" style="gap:6px;margin-bottom:6px;">
+              <select id="sg-msg-channel" style="width:160px;margin:0;padding:5px 8px;font-size:12px;"></select>
+              <input id="sg-msg-topic" placeholder="topic (e.g. learn.git)" style="width:155px;margin:0;padding:5px 8px;font-size:12px;">
+              <input id="sg-msg-subject" placeholder="Subject (optional)" style="flex:1;margin:0;padding:5px 8px;font-size:12px;">
+            </div>
+            <div class="row" style="gap:6px;">
+              <input id="sg-msg-body" placeholder="Share an update, discovery, or /learn insight with the Sangha…" style="flex:1;margin:0;padding:7px 10px;font-size:12.5px;" onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();postSanghaMessage();}">
+              <button class="btn" style="padding:7px 14px;" onclick="postSanghaMessage()">Post &amp; Sync</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="sangha-split-right" class="pane-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize /learn Vault pane (double-click to reset)"></div>
+
+        <!-- Right Resizable & Collapsible Rail: /learn Knowledge Vault -->
+        <aside class="sangha-pane sangha-pane-right" aria-label="/learn Knowledge Vault">
+          <div class="sangha-pane-hdr">
+            <h3>/learn Knowledge Vault</h3>
+            <div class="row" style="gap:5px;">
+              <button class="btn" style="padding:3px 9px;font-size:11.5px;" onclick="toggleLearnComposer()">+ Share /learn</button>
+              <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="toggleSanghaPane('right')" title="Minimize panel">&raquo;</button>
+            </div>
+          </div>
+          <div class="sangha-pane-body">
+            <div id="sangha-learn-composer" class="monk-card hidden">
+              <div style="font-weight:700;color:var(--gold);font-size:12px;margin-bottom:6px;">Publish Permanent /learn Entry (ttl=0)</div>
+              <input id="sg-lrn-title" placeholder="Title (e.g. Zero-CDP Chrome Profile Routing)" style="margin-bottom:6px;padding:6px 8px;font-size:12px;">
+              <div class="row" style="gap:6px;margin-bottom:6px;">
+                <select id="sg-lrn-ns" style="flex:1;margin:0;padding:5px 8px;font-size:12px;"></select>
+                <input id="sg-lrn-tags" placeholder="tags: learn, git" style="flex:1;margin:0;padding:5px 8px;font-size:12px;">
+              </div>
+              <textarea id="sg-lrn-content" rows="4" placeholder="Write crisp Markdown knowledge that every teammate's AI can search via FTS5…" style="margin-bottom:6px;font-size:12px;"></textarea>
+              <div class="row" style="justify-content:flex-end;gap:6px;">
+                <button class="btn-ghost" style="padding:4px 10px;font-size:11.5px;" onclick="toggleLearnComposer(false)">Cancel</button>
+                <button class="btn" style="padding:4px 12px;font-size:11.5px;" onclick="postSanghaLearning()">Save &amp; Sync</button>
+              </div>
+            </div>
+            <input id="sg-lrn-search" type="search" placeholder="Filter /learn entries…" oninput="renderSanghaVault()" style="margin-bottom:8px;padding:6px 9px;font-size:12px;">
+            <div id="sangha-ns-pills" style="margin-bottom:8px;"></div>
+            <div id="sangha-vault-list"></div>
+          </div>
+        </aside>
+      </div>
     </div>
   </section>
 
@@ -1294,12 +1553,7 @@ function renderMd(src) {
 }
 
 document.querySelectorAll('nav.tabs button').forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
-    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
-    btn.classList.add('active');
-    $('#tab-' + btn.dataset.tab).classList.remove('hidden');
-  };
+  btn.onclick = () => switchTab(btn.dataset.tab);
 });
 
 $('#c-scope').onchange = () => {
@@ -1491,6 +1745,11 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
   const panel = $('#tab-' + tabName);
   if (panel) panel.classList.remove('hidden');
+  if (tabName === 'sangha') {
+    loadSanghaBoard(_sanghaState.boardName || '');
+  } else {
+    document.body.classList.remove('sangha-theater');
+  }
 }
 
 function handleStatClick(kind) {
@@ -1985,7 +2244,8 @@ function renderOverview(data) {
         ${gb.agent_export_mode && gb.agent_export_mode !== 'all' ? `<span class="badge b-standby">agents: ${esc(gb.agent_export_mode)}</span>` : ''}
         ${gb.include_tasks === false ? `<span class="badge">tasks: off</span>` : ''}
         ${gb.auto_sync_seconds ? `<span class="badge b-active">auto ${esc(gb.auto_sync_seconds)}s</span>` : '<span class="badge">manual</span>'}
-        <button class="btn-ghost" style="margin-left:auto;" onclick="syncBoard('${esc(gb.board_name)}')">Sync Now</button>
+        <button class="btn" style="margin-left:auto;padding:4px 10px;font-size:11.5px;" onclick="openBoardInSangha('${esc(gb.board_name)}')">&#10022; Open Sangha</button>
+        <button class="btn-ghost" onclick="syncBoard('${esc(gb.board_name)}')">Sync Now</button>
       </div>
       <div class="sub">Path: <code>${esc(gb.repo_path)}</code></div>
       ${gb.remote_url ? `<div class="sub">Remote: <code>${esc(gb.remote_url)}</code></div>` : ''}
@@ -1996,6 +2256,9 @@ function renderOverview(data) {
 
   renderContactsList(data.contacts || []);
   renderSpellwireRepos(data.spellwire_repos || [], data.git_boards || []);
+  if ((data.git_boards || []).length && !_sanghaState.data) {
+    loadSanghaBoard(_sanghaState.boardName || '');
+  }
   if (data.emissary) applyEmissaryUI(data.emissary);
   if (data.lifecycle_policy) applyLifecycleVisualState(!!data.lifecycle_policy.rotating_archival_enabled);
 }
@@ -3017,6 +3280,623 @@ refreshHosting();
 refreshAvatarStatus();
 loadSnippets();
 connectSSE();
+/* ── Hybrid Photorealistic Remote Sangha Studio JS ── */
+const _sanghaState = {
+  boardName: '',
+  data: null,
+  activeChannel: '',
+  activeMonkId: '__roshi__',
+  subtab: 'feed',
+  activeNs: 'all',
+  expandedKey: '',
+  leftW: 380,
+  rightW: 345,
+  leftCollapsed: false,
+  rightCollapsed: false,
+  viewMode: 'normal',
+  preModeSnapshot: null,
+};
+
+function _loadSanghaLayoutPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('roshi_sangha_layout_v1') || '{}');
+    if (raw.leftW) _sanghaState.leftW = Math.min(560, Math.max(250, Number(raw.leftW)));
+    if (raw.rightW) _sanghaState.rightW = Math.min(540, Math.max(240, Number(raw.rightW)));
+    if (typeof raw.leftCollapsed === 'boolean') _sanghaState.leftCollapsed = raw.leftCollapsed;
+    if (typeof raw.rightCollapsed === 'boolean') _sanghaState.rightCollapsed = raw.rightCollapsed;
+  } catch (e) {}
+  _applySanghaLayout();
+}
+
+function _saveSanghaLayoutPrefs() {
+  try {
+    localStorage.setItem('roshi_sangha_layout_v1', JSON.stringify({
+      leftW: _sanghaState.leftW,
+      rightW: _sanghaState.rightW,
+      leftCollapsed: _sanghaState.leftCollapsed,
+      rightCollapsed: _sanghaState.rightCollapsed,
+    }));
+  } catch (e) {}
+}
+
+function _applySanghaLayout() {
+  const root = $('#sangha-studio-root');
+  const ws = $('#sangha-workspace');
+  if (!root || !ws) return;
+  root.style.setProperty('--sangha-left-w', _sanghaState.leftW + 'px');
+  root.style.setProperty('--sangha-right-w', _sanghaState.rightW + 'px');
+  ws.dataset.leftCollapsed = _sanghaState.leftCollapsed ? 'true' : 'false';
+  ws.dataset.rightCollapsed = _sanghaState.rightCollapsed ? 'true' : 'false';
+  root.dataset.viewMode = _sanghaState.viewMode;
+  document.body.classList.toggle('sangha-theater', _sanghaState.viewMode === 'theater' || _sanghaState.viewMode === 'immersive');
+  const btnL = $('#sangha-toggle-left');
+  const btnR = $('#sangha-toggle-right');
+  const btnT = $('#sangha-theater-btn');
+  const btnF = $('#sangha-fs-btn');
+  const exitFs = $('#sangha-exit-fs');
+  if (btnL) btnL.style.borderColor = _sanghaState.leftCollapsed ? 'var(--gold)' : '';
+  if (btnR) btnR.style.borderColor = _sanghaState.rightCollapsed ? 'var(--gold)' : '';
+  if (btnT) btnT.style.borderColor = _sanghaState.viewMode === 'theater' ? 'var(--gold)' : '';
+  if (btnF) btnF.style.borderColor = _sanghaState.viewMode === 'immersive' ? 'var(--accent)' : '';
+  if (exitFs) exitFs.classList.toggle('hidden', _sanghaState.viewMode !== 'immersive');
+}
+
+function toggleSanghaPane(side) {
+  if (side === 'left') _sanghaState.leftCollapsed = !_sanghaState.leftCollapsed;
+  if (side === 'right') _sanghaState.rightCollapsed = !_sanghaState.rightCollapsed;
+  _saveSanghaLayoutPrefs();
+  _applySanghaLayout();
+}
+
+function toggleSanghaTheater(forceVal) {
+  const entering = typeof forceVal === 'boolean' ? forceVal : (_sanghaState.viewMode !== 'theater');
+  if (entering) {
+    if (_sanghaState.viewMode === 'normal') {
+      _sanghaState.preModeSnapshot = { leftCollapsed: _sanghaState.leftCollapsed, rightCollapsed: _sanghaState.rightCollapsed };
+    }
+    _sanghaState.viewMode = 'theater';
+    _sanghaState.leftCollapsed = true;
+    _sanghaState.rightCollapsed = true;
+  } else {
+    _sanghaState.viewMode = 'normal';
+    if (_sanghaState.preModeSnapshot) {
+      _sanghaState.leftCollapsed = _sanghaState.preModeSnapshot.leftCollapsed;
+      _sanghaState.rightCollapsed = _sanghaState.preModeSnapshot.rightCollapsed;
+      _sanghaState.preModeSnapshot = null;
+    }
+  }
+  _applySanghaLayout();
+}
+
+async function toggleSanghaFullscreen(forceVal) {
+  const root = $('#sangha-studio-root');
+  if (!root) return;
+  const isFs = !!document.fullscreenElement;
+  const entering = typeof forceVal === 'boolean' ? forceVal : !isFs;
+  if (entering) {
+    if (_sanghaState.viewMode === 'normal') {
+      _sanghaState.preModeSnapshot = { leftCollapsed: _sanghaState.leftCollapsed, rightCollapsed: _sanghaState.rightCollapsed };
+    }
+    _sanghaState.viewMode = 'immersive';
+    _sanghaState.leftCollapsed = true;
+    _sanghaState.rightCollapsed = true;
+    _applySanghaLayout();
+    try { await root.requestFullscreen(); } catch (e) {}
+  } else {
+    if (document.fullscreenElement) {
+      try { await document.exitFullscreen(); } catch (e) {}
+    }
+    _sanghaState.viewMode = 'normal';
+    if (_sanghaState.preModeSnapshot) {
+      _sanghaState.leftCollapsed = _sanghaState.preModeSnapshot.leftCollapsed;
+      _sanghaState.rightCollapsed = _sanghaState.preModeSnapshot.rightCollapsed;
+      _sanghaState.preModeSnapshot = null;
+    }
+    _applySanghaLayout();
+  }
+}
+
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && _sanghaState.viewMode === 'immersive') {
+    _sanghaState.viewMode = 'normal';
+    if (_sanghaState.preModeSnapshot) {
+      _sanghaState.leftCollapsed = _sanghaState.preModeSnapshot.leftCollapsed;
+      _sanghaState.rightCollapsed = _sanghaState.preModeSnapshot.rightCollapsed;
+      _sanghaState.preModeSnapshot = null;
+    }
+    _applySanghaLayout();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  const tag = (document.activeElement?.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable) return;
+  const sanghaVisible = !$('#tab-sangha')?.classList.contains('hidden');
+  if (!sanghaVisible) return;
+  if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleSanghaTheater(); }
+  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleSanghaFullscreen(); }
+});
+
+function _wireSanghaSplitters() {
+  const wire = (id, side) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      document.body.classList.add('is-resizing');
+      el.classList.add('dragging');
+      const startX = ev.clientX;
+      const startW = side === 'left' ? _sanghaState.leftW : _sanghaState.rightW;
+      const onMove = (m) => {
+        const dx = m.clientX - startX;
+        if (side === 'left') _sanghaState.leftW = Math.min(560, Math.max(250, startW + dx));
+        else _sanghaState.rightW = Math.min(540, Math.max(240, startW - dx));
+        _applySanghaLayout();
+      };
+      const onUp = () => {
+        document.body.classList.remove('is-resizing');
+        el.classList.remove('dragging');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        _saveSanghaLayoutPrefs();
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+    el.addEventListener('dblclick', () => {
+      if (side === 'left') _sanghaState.leftW = 380;
+      else _sanghaState.rightW = 345;
+      _saveSanghaLayoutPrefs();
+      _applySanghaLayout();
+    });
+    el.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
+      ev.preventDefault();
+      const step = ev.key === 'ArrowRight' ? 18 : -18;
+      if (side === 'left') _sanghaState.leftW = Math.min(560, Math.max(250, _sanghaState.leftW + step));
+      else _sanghaState.rightW = Math.min(540, Math.max(240, _sanghaState.rightW - step));
+      _saveSanghaLayoutPrefs();
+      _applySanghaLayout();
+    });
+  };
+  wire('#sangha-split-left', 'left');
+  wire('#sangha-split-right', 'right');
+}
+
+function openBoardInSangha(boardName) {
+  _sanghaState.boardName = boardName || '';
+  switchTab('sangha');
+}
+
+async function loadSanghaBoard(boardName) {
+  const q = boardName ? ('?board=' + encodeURIComponent(boardName)) : '';
+  try {
+    const data = await api('/api/git-boards/sangha' + q);
+    _sanghaState.data = data;
+    if (data.board) _sanghaState.boardName = data.board.board_name;
+    renderSangha();
+  } catch (e) {
+    const body = $('#sangha-center-body');
+    if (body) body.innerHTML = `<div class="empty">Unable to load Remote Sangha: ${esc(e.message)}</div>`;
+  }
+}
+
+function setSanghaSubtab(tab) {
+  _sanghaState.subtab = tab;
+  document.querySelectorAll('#sangha-subtabs button').forEach(b => b.classList.toggle('active', b.dataset.subtab === tab));
+  renderSanghaCenter();
+}
+
+function selectSanghaChannel(ch) {
+  _sanghaState.activeChannel = (_sanghaState.activeChannel === ch) ? '' : ch;
+  renderSanghaChannels();
+  renderSanghaCenter();
+}
+
+function selectSanghaMonk(monkId) {
+  _sanghaState.activeMonkId = monkId || '__roshi__';
+  renderSanghaEnso();
+  renderSanghaMonkDetail();
+}
+
+function setSanghaNamespace(ns) {
+  _sanghaState.activeNs = ns || 'all';
+  renderSanghaVault();
+}
+
+function toggleLearnComposer(forceVal) {
+  const el = $('#sangha-learn-composer');
+  if (!el) return;
+  if (typeof forceVal === 'boolean') el.classList.toggle('hidden', !forceVal);
+  else el.classList.toggle('hidden');
+}
+
+function renderSangha() {
+  const d = _sanghaState.data;
+  if (!d) return;
+  const sel = $('#sangha-board-select');
+  const boards = d.boards || [];
+  if (sel) {
+    sel.innerHTML = boards.length
+      ? boards.map(b => `<option value="${esc(b.board_name)}" ${d.board && b.board_name === d.board.board_name ? 'selected' : ''}>${esc(b.board_name)}</option>`).join('')
+      : '<option value="">No Remote Git Boards Connected</option>';
+  }
+  const b = d.board;
+  const metaEl = $('#sangha-meta-badges');
+  const teleEl = $('#sangha-hero-telemetry');
+  if (b) {
+    if (metaEl) {
+      metaEl.innerHTML = `
+        <span class="badge">${esc(b.visibility)}</span>
+        <span class="badge">branch: ${esc(b.branch)}</span>
+        <span class="badge b-standby">agents: ${esc(b.agent_export_mode || 'all')}</span>
+        ${b.auto_sync_seconds ? `<span class="badge b-active">auto ${esc(b.auto_sync_seconds)}s</span>` : '<span class="badge">manual</span>'}
+      `;
+    }
+    const repoLabel = (b.remote_url || b.board_name).replace(/^git@github\.com:/, '').replace(/\.git$/, '');
+    if (teleEl) {
+      teleEl.innerHTML = `
+        <strong style="color:var(--gold);">${esc(repoLabel)}</strong>
+        <span>&bull;</span>
+        <span>${(d.monks || []).length} synced monk${(d.monks || []).length === 1 ? '' : 's'}</span>
+        <span>&bull;</span>
+        <span>${(d.resources || []).length} /learn entries</span>
+        <span>&bull;</span>
+        <span>commit <code>${esc((b.last_commit || 'local').slice(0, 7))}</code></span>
+      `;
+    }
+    const chSel = $('#sg-msg-channel');
+    const chList = (b.channels || []).filter(c => c !== '*');
+    if (chSel) {
+      const curCh = chSel.value;
+      chSel.innerHTML = (chList.length ? chList : ['general']).map(c => `<option value="${esc(c)}" ${c === curCh ? 'selected' : ''}>#${esc(c)}</option>`).join('');
+      if (!curCh && chList.includes('twin-learnings')) chSel.value = 'twin-learnings';
+    }
+    const nsSel = $('#sg-lrn-ns');
+    const nsList = (b.resource_namespaces && b.resource_namespaces.length) ? b.resource_namespaces : [b.board_name, 'shared'];
+    if (nsSel) {
+      nsSel.innerHTML = nsList.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    }
+  } else {
+    if (metaEl) metaEl.innerHTML = '<span class="badge">disconnected</span>';
+    if (teleEl) teleEl.textContent = 'Connect a private Git board in the Git Sync Boards tab to activate your Remote Sangha.';
+  }
+  renderSanghaEnso();
+  renderSanghaMonkDetail();
+  renderSanghaChannels();
+  renderSanghaCenter();
+  renderSanghaVault();
+}
+
+function renderSanghaEnso() {
+  const stage = $('#sangha-enso-stage');
+  const d = _sanghaState.data;
+  if (!stage || !d) return;
+  const monks = d.monks || [];
+  const em = d.emissary || {};
+  const centerName = em.human_partner || 'Roshi';
+  const cx = 170, cy = 170, r = 116;
+
+  // Build orbiting monk nodes (real synced monks + subtle Invite Teammate slot)
+  const nodes = monks.map(m => ({
+    id: m.agent_id,
+    label: m.alias || m.display_name || 'monk',
+    sub: m.human_partner || m.machine_id || '',
+    isLocalEmissary: em.name && (m.alias || '').toLowerCase() === em.name.toLowerCase(),
+    avatar: (em.name && (m.alias || '').toLowerCase() === em.name.toLowerCase() && em.avatar_url) ? em.avatar_url : '',
+    raw: m,
+  }));
+  nodes.push({ id: '__invite__', label: '+ Invite', sub: 'Teammate', isInvite: true });
+
+  const n = Math.max(nodes.length, 1);
+  const placed = nodes.map((nd, idx) => {
+    const angle = (-Math.PI / 2) + (idx * 2 * Math.PI / n);
+    return { ...nd, x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle) };
+  });
+
+  // Inter-monk wisdom arcs + radial filaments to the 5D Roshi center
+  let filaments = '';
+  placed.forEach((p, idx) => {
+    if (p.isInvite) return;
+    filaments += `<line x1="${cx}" y1="${cy}" x2="${p.x.toFixed(1)}" y2="${p.y.toFixed(1)}" stroke="url(#ensoGoldCyan)" stroke-width="1.5" opacity="0.72" class="enso-arc-flow" />`;
+    const next = placed[(idx + 1) % placed.length];
+    if (next && !next.isInvite && placed.length > 2) {
+      filaments += `<path d="M ${p.x.toFixed(1)} ${p.y.toFixed(1)} Q ${cx} ${cy} ${next.x.toFixed(1)} ${next.y.toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="1" opacity="0.35" class="enso-arc-flow" />`;
+    }
+  });
+
+  // 5D sacred geometry nested penteract halo behind center Roshi
+  const penteract = `
+    <g class="penteract-glow" opacity="0.75">
+      <polygon points="170,114 218,142 218,198 170,226 122,198 122,142" fill="none" stroke="#d4a853" stroke-width="1.2" opacity="0.7"/>
+      <polygon points="170,126 208,148 208,192 170,214 132,192 132,148" fill="none" stroke="#38bdf8" stroke-width="1" opacity="0.75"/>
+      <line x1="170" y1="114" x2="170" y2="226" stroke="#38bdf8" stroke-width="0.7" opacity="0.4"/>
+      <line x1="122" y1="142" x2="218" y2="198" stroke="#d4a853" stroke-width="0.7" opacity="0.4"/>
+      <line x1="218" y1="142" x2="122" y2="198" stroke="#d4a853" stroke-width="0.7" opacity="0.4"/>
+    </g>
+  `;
+
+  let nodeMarkup = '';
+  placed.forEach((p, idx) => {
+    const sel = _sanghaState.activeMonkId === p.id;
+    const clipId = `monkClip${idx}`;
+    if (p.isInvite) {
+      nodeMarkup += `
+        <g class="enso-node" onclick="setSanghaSubtab('onboarding')">
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="21" fill="rgba(12,20,38,0.92)" stroke="rgba(148,163,184,0.45)" stroke-dasharray="4 3" stroke-width="1.5" class="node-ring"/>
+          <text x="${p.x.toFixed(1)}" y="${(p.y + 5).toFixed(1)}" text-anchor="middle" fill="#94a3b8" font-size="16" font-weight="700">+</text>
+          <text x="${p.x.toFixed(1)}" y="${(p.y + 34).toFixed(1)}" text-anchor="middle" fill="#94a3b8" font-size="10.5" font-weight="600">Invite Monk</text>
+        </g>`;
+      return;
+    }
+    const initials = (p.label || 'M').slice(0, 2).toUpperCase();
+    nodeMarkup += `
+      <g class="enso-node" onclick="selectSanghaMonk('${esc(p.id)}')">
+        <defs><clipPath id="${clipId}"><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="21"/></clipPath></defs>
+        <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="23" fill="#08101c" stroke="${sel ? '#38bdf8' : '#d4a853'}" stroke-width="${sel ? '3' : '2'}" class="node-ring"/>
+        ${p.avatar
+          ? `<image href="${esc(p.avatar)}" x="${(p.x - 21).toFixed(1)}" y="${(p.y - 21).toFixed(1)}" width="42" height="42" preserveAspectRatio="xMidYMid slice" clip-path="url(#${clipId})"/>`
+          : `<text x="${p.x.toFixed(1)}" y="${(p.y + 5).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="12" font-weight="800">${esc(initials)}</text>`}
+        <circle cx="${(p.x + 16).toFixed(1)}" cy="${(p.y + 16).toFixed(1)}" r="4.5" fill="#34d399" stroke="#08101c" stroke-width="1.5"/>
+        <text x="${p.x.toFixed(1)}" y="${(p.y + 36).toFixed(1)}" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">${esc(p.label)}</text>
+      </g>`;
+  });
+
+  const roshiSel = _sanghaState.activeMonkId === '__roshi__';
+  stage.innerHTML = `
+    <svg viewBox="0 0 340 340" role="img" aria-label="Living Ensō Sangha Constellation">
+      <defs>
+        <linearGradient id="ensoGoldCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#d4a853"/>
+          <stop offset="55%" stop-color="#f5d98e"/>
+          <stop offset="100%" stop-color="#38bdf8"/>
+        </linearGradient>
+        <clipPath id="roshiCenterClip"><circle cx="${cx}" cy="${cy}" r="36"/></clipPath>
+      </defs>
+      <!-- Brushed Gold & Cyan Living Ensō Ring -->
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="url(#ensoGoldCyan)" stroke-width="9" stroke-linecap="round" stroke-dasharray="640 88" opacity="0.88"/>
+      <circle cx="${cx}" cy="${cy}" r="${r + 7}" fill="none" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="480 280" opacity="0.55"/>
+      ${penteract}
+      ${filaments}
+      <!-- Center Photorealistic Roshi Medallion -->
+      <g class="enso-node" onclick="selectSanghaMonk('__roshi__')">
+        <circle cx="${cx}" cy="${cy}" r="39" fill="#08101c" stroke="${roshiSel ? '#38bdf8' : '#d4a853'}" stroke-width="${roshiSel ? '3.4' : '2.4'}" class="node-ring"/>
+        <image href="/assets/roshi-sangha-center.png?v=1" x="${cx - 36}" y="${cy - 36}" width="72" height="72" preserveAspectRatio="xMidYMid slice" clip-path="url(#roshiCenterClip)"/>
+        <rect x="${cx - 46}" y="${cy + 42}" width="92" height="19" rx="9" fill="rgba(8,16,28,0.9)" stroke="rgba(212,168,83,0.45)"/>
+        <text x="${cx}" y="${cy + 55}" text-anchor="middle" fill="#d4a853" font-size="10.5" font-weight="800">${esc(centerName)} · 5D Core</text>
+      </g>
+      ${nodeMarkup}
+    </svg>
+  `;
+}
+
+function renderSanghaMonkDetail() {
+  const el = $('#sangha-monk-detail');
+  const d = _sanghaState.data;
+  if (!el || !d) return;
+  const monks = d.monks || [];
+  if (_sanghaState.activeMonkId === '__roshi__') {
+    const em = d.emissary || {};
+    el.innerHTML = `
+      <div class="row" style="gap:10px;align-items:center;">
+        <img src="/assets/roshi-sangha-center.png?v=1" alt="Roshi" style="width:38px;height:38px;border-radius:50%;border:2px solid var(--gold);object-fit:cover;">
+        <div>
+          <div style="font-weight:800;color:var(--gold);font-size:13px;">${esc(em.human_partner || 'Roshi')} &middot; Sangha Center</div>
+          <div class="sub">Shared 5D Wisdom Core &bull; ${monks.length} Monk${monks.length===1?'':'s'} &bull; ${(d.resources||[]).length} /learn Entries</div>
+        </div>
+      </div>
+      <div class="sub" style="margin-top:6px;">Click any orbiting monk on the Living Ensō ring to inspect their capabilities, partner, and sync status.</div>
+    `;
+    return;
+  }
+  const m = monks.find(x => x.agent_id === _sanghaState.activeMonkId) || monks[0];
+  if (!m) {
+    el.innerHTML = '<div class="sub">No synced team monks yet. Run Sync Now to publish your primary Emissary profile.</div>';
+    return;
+  }
+  const caps = (m.capabilities || []).map(c => `<span class="badge">${esc(c)}</span>`).join(' ');
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between;align-items:center;">
+      <strong style="color:#f8fafc;font-size:13px;">@${esc(m.alias || m.display_name)}</strong>
+      <span class="badge b-active">${esc(m.status || 'active')}</span>
+    </div>
+    <div class="sub" style="margin:3px 0 6px;">${esc(m.display_name || '')} ${m.role ? '&bull; ' + esc(m.role) : ''}</div>
+    <div class="sub">Partner: <strong style="color:var(--gold);">${esc(m.human_partner || '—')}</strong> &bull; Machine: <code>${esc(m.machine_id || 'remote')}</code></div>
+    <div class="sub" style="margin-top:4px;">Last seen: ${esc(m.last_seen_at || '—')}</div>
+    ${caps ? `<div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">${caps}</div>` : ''}
+  `;
+}
+
+function renderSanghaChannels() {
+  const el = $('#sangha-channels-bar');
+  const d = _sanghaState.data;
+  if (!el || !d) return;
+  const chs = d.channels || [];
+  el.innerHTML = `
+    <button class="sangha-ch-pill ${!_sanghaState.activeChannel ? 'active' : ''}" onclick="selectSanghaChannel('')">All Channels</button>
+    ${chs.map(c => `<button class="sangha-ch-pill ${_sanghaState.activeChannel === c.name ? 'active' : ''}" onclick="selectSanghaChannel('${esc(c.name)}')">#${esc(c.name)} <span style="opacity:.7;">(${c.message_count || 0})</span></button>`).join('')}
+  `;
+}
+
+function renderSanghaCenter() {
+  const body = $('#sangha-center-body');
+  const pill = $('#sangha-active-filter-pill');
+  const comp = $('#sangha-composer');
+  const d = _sanghaState.data;
+  if (!body || !d) return;
+  if (comp) comp.classList.toggle('hidden', _sanghaState.subtab !== 'feed' || !d.board);
+
+  if (_sanghaState.subtab === 'monks') {
+    const monks = d.monks || [];
+    if (pill) pill.textContent = `${monks.length} registered monk${monks.length===1?'':'s'}`;
+    body.innerHTML = monks.length ? monks.map(m => `
+      <div class="item">
+        <div class="meta">
+          <strong style="color:var(--gold);">@${esc(m.alias || m.agent_id)}</strong>
+          <span class="badge">${esc(m.client_type || 'emissary')}</span>
+          <span class="badge b-active">${esc(m.status || 'active')}</span>
+          ${m.human_partner ? `<span class="badge b-standby">partner: ${esc(m.human_partner)}</span>` : ''}
+          <span style="margin-left:auto;"><code>${esc(m.machine_id || 'remote')}</code></span>
+        </div>
+        <div style="font-weight:600;font-size:13px;margin:4px 0;">${esc(m.display_name || '')} ${m.role ? '— ' + esc(m.role) : ''}</div>
+        <div class="sub">${esc(m.summary || '')}</div>
+        <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">${(m.capabilities || []).map(c => `<span class="badge">${esc(c)}</span>`).join('')}</div>
+      </div>
+    `).join('') : '<div class="empty">No remote monks registered in this board yet.</div>';
+    return;
+  }
+
+  if (_sanghaState.subtab === 'onboarding') {
+    const b = d.board || {};
+    const remote = b.remote_url || 'git@github.com:org/team-agent-board.git';
+    const bname = b.board_name || 'twin-agent-board';
+    const chs = (b.channels || ['twin-general', 'twin-learnings', 'twin-capabilities', 'twin-announcements']).join(',');
+    const nss = (b.resource_namespaces || ['twin-learn', 'twin-knowledge', 'twin-capabilities', bname]).join(',');
+    if (pill) pill.textContent = 'Connect any TWiN teammate AI';
+    const cmd = `roshi-agent-board git-add \\\n  --name ${bname} \\\n  --remote ${remote} \\\n  --branch ${b.branch || 'main'} \\\n  --visibility ${b.visibility || 'private'} \\\n  --channels "${chs}" \\\n  --agent-export-mode emissary_only \\\n  --resource-namespaces "${nss}" \\\n  --no-tasks \\\n  --auto-sync 120\n\nroshi-agent-board git-sync --name ${bname}`;
+    body.innerHTML = `
+      <div class="monk-card">
+        <div style="font-weight:800;color:var(--gold);margin-bottom:6px;">Invite Any Teammate's AI to the Living Ensō</div>
+        <div class="sub" style="margin-bottom:10px;">Works across <strong>Antigravity, Codex, Claude Code, Hermes, OpenClaw, and Cursor</strong> via <code>roshi-agent-board-mcp</code>. Privacy-safe <code>emissary_only</code> mode keeps personal local threads strictly private.</div>
+        <pre id="sg-onboard-cmd">${esc(cmd)}</pre>
+        <button class="btn-ghost" onclick="navigator.clipboard?.writeText($('#sg-onboard-cmd').textContent);this.textContent='Copied!';setTimeout(()=>this.textContent='Copy Onboarding Command',1500);">Copy Onboarding Command</button>
+      </div>
+    `;
+    return;
+  }
+
+  // Default: Team Feed
+  let msgs = d.messages || [];
+  if (_sanghaState.activeChannel) {
+    msgs = msgs.filter(m => m.channel_name === _sanghaState.activeChannel);
+  }
+  if (pill) pill.textContent = _sanghaState.activeChannel ? `#${_sanghaState.activeChannel} (${msgs.length})` : `All board messages (${msgs.length})`;
+  body.innerHTML = msgs.length ? msgs.map(m => `
+    <div class="item">
+      <div class="meta">
+        <strong style="color:var(--gold);">@${esc(m.sender_alias || m.sender_id)}</strong>
+        ${m.human_partner ? `<span class="badge b-standby">${esc(m.human_partner)}</span>` : ''}
+        ${m.origin_machine ? `<span class="badge">${esc(m.origin_machine)}</span>` : ''}
+        ${m.channel_name ? `<span class="md-channel">#${esc(m.channel_name)}</span>` : ''}
+        ${m.topic ? `<span class="badge b-active">${esc(m.topic)}</span>` : ''}
+        <span style="margin-left:auto;">${esc(m.created_at || '')}</span>
+      </div>
+      ${m.subject ? `<div style="font-weight:700;color:#f8fafc;margin:4px 0 3px;">${esc(m.subject)}</div>` : ''}
+      <div class="md">${renderMd(m.body || '')}</div>
+    </div>
+  `).join('') : '<div class="empty">No messages in this channel yet. Share the first /learn insight below!</div>';
+}
+
+function renderSanghaVault() {
+  const pillsEl = $('#sangha-ns-pills');
+  const listEl = $('#sangha-vault-list');
+  const d = _sanghaState.data;
+  if (!listEl || !d) return;
+  const resources = d.resources || [];
+  const nsSet = new Set(['all', ...((d.board && d.board.resource_namespaces) || []), ...resources.map(r => r.namespace).filter(Boolean)]);
+  if (pillsEl) {
+    pillsEl.innerHTML = Array.from(nsSet).map(ns => `
+      <button class="sangha-ch-pill ${_sanghaState.activeNs === ns ? 'active' : ''}" onclick="setSanghaNamespace('${esc(ns)}')">${ns === 'all' ? 'All' : esc(ns)}</button>
+    `).join('');
+  }
+  const q = ($('#sg-lrn-search')?.value || '').trim().toLowerCase();
+  const filtered = resources.filter(r => {
+    if (_sanghaState.activeNs !== 'all' && r.namespace !== _sanghaState.activeNs) return false;
+    if (!q) return true;
+    const hay = `${r.title} ${r.resource_key} ${r.content} ${(r.tags || []).join(' ')}`.toLowerCase();
+    return hay.includes(q);
+  });
+  listEl.innerHTML = filtered.length ? filtered.map(r => {
+    const exp = _sanghaState.expandedKey === r.resource_key;
+    const preview = (r.content || '').slice(0, 160) + ((r.content || '').length > 160 ? '…' : '');
+    return `
+      <div class="learn-card ${exp ? 'expanded' : ''}" onclick="_sanghaState.expandedKey=(_sanghaState.expandedKey==='${esc(r.resource_key)}'?'':'${esc(r.resource_key)}');renderSanghaVault();">
+        <div style="font-weight:700;color:#f8fafc;font-size:13px;margin-bottom:4px;">${esc(r.title || r.resource_key)}</div>
+        <div class="row" style="gap:4px;flex-wrap:wrap;margin-bottom:6px;">
+          <span class="badge b-standby">${esc(r.namespace)}</span>
+          ${!r.expires_at ? '<span class="badge b-active">permanent</span>' : ''}
+          ${(r.tags || []).slice(0, 4).map(t => `<span class="badge">${esc(t)}</span>`).join('')}
+        </div>
+        <div class="md" style="font-size:12px;">${exp ? renderMd(r.content || '') : esc(preview)}</div>
+        <div class="sub" style="margin-top:5px;font-size:11px;"><code>${esc(r.resource_key)}</code> &bull; v${esc(r.version || 1)} &bull; ${esc(r.updated_at || '')}</div>
+      </div>
+    `;
+  }).join('') : '<div class="empty">No /learn entries match this filter yet. Click "+ Share /learn" to publish one!</div>';
+}
+
+async function syncSanghaNow() {
+  const bname = _sanghaState.boardName;
+  if (!bname) return;
+  const loader = $('#sangha-sync-loader');
+  if (loader) loader.classList.remove('hidden');
+  try {
+    await api('/api/git-boards/sync', { method: 'POST', body: JSON.stringify({ board_name: bname, direction: 'both' }) });
+    await loadSanghaBoard(bname);
+    await refreshOverview();
+  } finally {
+    if (loader) loader.classList.add('hidden');
+  }
+}
+
+async function postSanghaMessage() {
+  const bname = _sanghaState.boardName;
+  const ch = $('#sg-msg-channel')?.value || 'twin-learnings';
+  const topic = ($('#sg-msg-topic')?.value || '').trim();
+  const subject = ($('#sg-msg-subject')?.value || '').trim();
+  const body = ($('#sg-msg-body')?.value || '').trim();
+  if (!body || !bname) return;
+  const em = _sanghaState.data?.emissary || {};
+  await api('/api/messages', {
+    method: 'POST',
+    body: JSON.stringify({
+      sender_id: em.name ? em.name.toLowerCase() : 'human-dashboard',
+      scope: 'channel',
+      channel_name: ch,
+      topic,
+      subject,
+      body,
+      sync_board: bname,
+      human_partner: em.human_partner || '',
+    }),
+  });
+  $('#sg-msg-body').value = '';
+  $('#sg-msg-subject').value = '';
+  await syncSanghaNow();
+}
+
+async function postSanghaLearning() {
+  const bname = _sanghaState.boardName;
+  const title = ($('#sg-lrn-title')?.value || '').trim();
+  const ns = $('#sg-lrn-ns')?.value || 'twin-learn';
+  const tags = ($('#sg-lrn-tags')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const content = ($('#sg-lrn-content')?.value || '').trim();
+  if (!title || !content || !bname) return;
+  const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'entry';
+  const key = (ns.includes('learn') ? 'learn:' : ns.includes('cap') ? 'cap:' : 'kb:') + slug;
+  const em = _sanghaState.data?.emissary || {};
+  await api('/api/resources', {
+    method: 'POST',
+    body: JSON.stringify({
+      resource_key: key,
+      namespace: ns,
+      title,
+      content,
+      content_type: 'markdown',
+      tags: tags.length ? tags : ['learn'],
+      author_agent_id: em.name ? em.name.toLowerCase() : 'human-dashboard',
+      project_name: bname,
+      ttl_seconds: 0,
+    }),
+  });
+  $('#sg-lrn-title').value = '';
+  $('#sg-lrn-content').value = '';
+  $('#sg-lrn-tags').value = '';
+  toggleLearnComposer(false);
+  await syncSanghaNow();
+}
+
+_loadSanghaLayoutPrefs();
+_wireSanghaSplitters();
 </script>
 __ROSHI_APP_INSTALL_WIDGET__
 </body>
@@ -3291,6 +4171,59 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
 
                 if path == "/api/git-boards/discover-spellwire":
                     self._send_json({"spellwire_repos": discover_local_spellwire_repos()})
+                    return
+
+                if path == "/api/git-boards/sangha":
+                    boards = store.list_git_boards()
+                    req_board = (qs.get("board", [""])[0] or "").strip().lower()
+                    selected = next((b for b in boards if b["board_name"] == req_board), None) if req_board else (boards[0] if boards else None)
+                    cfg_now = ensure_emissary_identity(config_store)
+                    em_payload = _emissary_payload(cfg_now)
+                    monks_by_id: dict[str, dict[str, Any]] = {}
+                    channels_out: list[dict[str, Any]] = []
+                    messages_out: list[dict[str, Any]] = []
+                    resources_out: list[dict[str, Any]] = []
+                    if selected:
+                        repo_dir = Path(selected["repo_path"])
+                        ag_dir = repo_dir / "board" / "agents"
+                        if ag_dir.is_dir():
+                            for f in sorted(ag_dir.glob("*.json")):
+                                try:
+                                    ag = json.loads(f.read_text(encoding="utf-8"))
+                                    aid = str(ag.get("agent_id") or f.stem).strip()
+                                    if aid:
+                                        monks_by_id[aid] = ag
+                                except Exception:
+                                    continue
+                        b_channels = selected.get("channels") or []
+                        all_ch = {c["name"]: c for c in store.list_channels()}
+                        if "*" in b_channels:
+                            channels_out = list(all_ch.values())
+                        else:
+                            for cname in b_channels:
+                                if cname in all_ch:
+                                    channels_out.append(all_ch[cname])
+                                else:
+                                    channels_out.append({"name": cname, "description": "", "message_count": 0})
+                        messages_out = list(reversed(store.list_messages_for_git_board(selected["board_name"], channels=b_channels, limit=120)))
+                        cfg_ns = [n for n in (selected.get("resource_namespaces") or []) if str(n).strip()]
+                        allowed_ns = set(cfg_ns) | {selected["board_name"]} if cfg_ns else {selected["board_name"], "shared"}
+                        export_all_r = ("*" in b_channels) or ("*" in allowed_ns)
+                        resources_out = [
+                            r for r in store.list_resources(limit=120)
+                            if export_all_r or r.get("namespace") in allowed_ns
+                        ]
+                    self._send_json(
+                        {
+                            "boards": boards,
+                            "board": selected,
+                            "monks": list(monks_by_id.values()),
+                            "channels": channels_out,
+                            "messages": messages_out,
+                            "resources": resources_out,
+                            "emissary": em_payload,
+                        }
+                    )
                     return
 
                 if path == "/api/emissary":
@@ -4059,6 +4992,8 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         require_ack=bool(body.get("require_ack", False)),
                         wake_policy=eff_wake,
                         ttl_seconds=int(body.get("ttl_seconds") or 0),
+                        sync_board=str(body.get("sync_board") or ""),
+                        human_partner=str(body.get("human_partner") or cfg.emissary_human_partner or ""),
                     )
                     dispatch_side_effects(cfg, msg)
                     reinc_res = None
