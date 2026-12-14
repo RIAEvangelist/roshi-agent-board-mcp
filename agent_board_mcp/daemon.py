@@ -603,8 +603,8 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   body.sangha-theater .stats,
   body.sangha-theater .hosting-wrap { display: none !important; }
   .sangha-studio {
-    --sangha-left-w: 380px;
-    --sangha-right-w: 345px;
+    --sangha-left-w: 280px;
+    --sangha-right-w: 340px;
     display: flex; flex-direction: column; gap: 12px;
     background: var(--bg); border-radius: 14px;
   }
@@ -688,10 +688,25 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     background: linear-gradient(180deg, rgba(212,168,83,0.85), rgba(56,189,248,0.85));
     outline: none;
   }
+  .enso-card-split {
+    display: grid; grid-template-columns: 270px minmax(200px, 1fr); gap: 14px; align-items: center;
+    background: linear-gradient(145deg, rgba(13,22,40,0.95), rgba(8,14,26,0.98));
+    border: 1px solid rgba(212,168,83,0.28); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px;
+  }
+  @media (max-width: 1120px) { .enso-card-split { grid-template-columns: 1fr; } }
   .enso-stage {
-    position: relative; width: 100%; aspect-ratio: 1 / 1; max-width: 340px; margin: 0 auto 10px;
+    position: relative; width: 100%; aspect-ratio: 1 / 1; max-width: 266px; margin: 0 auto;
     border-radius: 14px; background: radial-gradient(circle at center, rgba(212,168,83,0.12) 0%, rgba(56,189,248,0.06) 44%, rgba(8,16,28,0.96) 78%);
     border: 1px solid rgba(212,168,83,0.22); overflow: hidden;
+  }
+  .repo-rail-card {
+    background: rgba(15,23,42,0.82); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 10px; margin-bottom: 8px; cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .repo-rail-card:hover { border-color: rgba(212,168,83,0.5); }
+  .repo-rail-card.active {
+    border-color: rgba(212,168,83,0.72); background: rgba(212,168,83,0.09);
+    box-shadow: inset 3px 0 0 var(--gold);
   }
   .enso-stage svg { width: 100%; height: 100%; display: block; }
   @keyframes ensoFlow { to { stroke-dashoffset: -48; } }
@@ -815,7 +830,6 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   <button data-tab="tasks">Tasks &amp; Handoffs</button>
   <button data-tab="resources">Blackboard &amp; Locks</button>
   <button data-tab="subs">Subscriptions</button>
-  <button data-tab="gitsync">Git Sync Boards</button>
   <button data-tab="connect">Connect Any AI</button>
 </nav>
 
@@ -1061,7 +1075,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
           <span>Syncing Sangha…</span>
         </span>
         <div class="row" style="margin-left:auto;gap:6px;">
-          <button class="btn-ghost" id="sangha-toggle-left" onclick="toggleSanghaPane('left')" title="Toggle Living Ensō Panel">&#9703; Ensō</button>
+          <button class="btn-ghost" id="sangha-toggle-left" onclick="toggleSanghaPane('left')" title="Toggle Git Repos &amp; Channels Rail">&#9703; Repos</button>
           <button class="btn-ghost" id="sangha-toggle-right" onclick="toggleSanghaPane('right')" title="Toggle /learn Vault Panel">/learn &#9704;</button>
           <button class="btn-ghost" id="sangha-theater-btn" onclick="toggleSanghaTheater()" title="Theater Mode (T)">&#9974; Theater (T)</button>
           <button class="btn-ghost" id="sangha-fs-btn" onclick="toggleSanghaFullscreen()" title="Immersive Fullscreen (F)">&#10530; Fullscreen (F)</button>
@@ -1075,35 +1089,76 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       </div>
 
       <div id="sangha-workspace" class="sangha-workspace" data-left-collapsed="false" data-right-collapsed="false">
-        <!-- Left Resizable & Collapsible Pane: Living Ensō Sangha + Channels -->
-        <aside class="sangha-pane sangha-pane-left" aria-label="Living Ensō Sangha">
+        <!-- Left Resizable & Collapsible Rail: Remote Git Repos, Connect Form, Channels & SpellWire -->
+        <aside class="sangha-pane sangha-pane-left" aria-label="Remote Git Repositories and Channels">
           <div class="sangha-pane-hdr">
-            <h3>The Living Ensō Sangha</h3>
-            <button class="btn-ghost" style="padding:2px 8px;font-size:11px;" onclick="toggleSanghaPane('left')" title="Minimize panel">&laquo;</button>
+            <h3>Remote Git Repos</h3>
+            <div class="row" style="gap:4px;">
+              <button class="btn" style="padding:3px 8px;font-size:11px;" onclick="toggleGitConnectForm()" title="Connect a Git Board">+ Connect</button>
+              <button class="btn-ghost" id="g-sync-all" style="padding:3px 7px;font-size:11px;" title="Sync all connected Git boards">&#8635; All</button>
+              <button class="btn-ghost" style="padding:2px 7px;font-size:11px;" onclick="toggleSanghaPane('left')" title="Minimize panel">&laquo;</button>
+            </div>
           </div>
           <div class="sangha-pane-body">
-            <div class="enso-stage" id="sangha-enso-stage"></div>
-            <div id="sangha-monk-detail" class="monk-card"></div>
-            <div style="margin-top:8px;">
+            <!-- Collapsible Connect a Git Sync Board Form -->
+            <div id="sangha-connect-form" class="monk-card hidden">
+              <div style="font-weight:700;color:var(--gold);font-size:12px;margin-bottom:6px;">Connect a Git Sync Board</div>
+              <input id="g-name" placeholder="Board name (e.g. twin-agent-board)" style="margin-bottom:5px;padding:5px 8px;font-size:12px;">
+              <input id="g-remote" placeholder="Remote URL (git@github.com:org/repo.git)" style="margin-bottom:5px;padding:5px 8px;font-size:12px;">
+              <input id="g-repo" placeholder="Local path (optional)" style="margin-bottom:5px;padding:5px 8px;font-size:12px;">
+              <input id="g-channels" value="twin-general,twin-learnings,twin-capabilities,twin-announcements" placeholder="Bound channels (comma-separated)" style="margin-bottom:5px;padding:5px 8px;font-size:12px;">
+              <input id="g-namespaces" value="twin-learn,twin-knowledge,twin-capabilities" placeholder="Knowledge namespaces" style="margin-bottom:5px;padding:5px 8px;font-size:12px;">
+              <div class="row" style="gap:5px;margin-bottom:6px;">
+                <select id="g-agent-mode" style="flex:1;margin:0;padding:5px 6px;font-size:11.5px;">
+                  <option value="emissary_only" selected>emissary_only (safe)</option>
+                  <option value="opted_in">opted_in</option>
+                  <option value="all">all local agents</option>
+                  <option value="none">none</option>
+                </select>
+                <input id="g-auto" type="number" value="120" min="0" title="Auto-sync seconds" style="width:68px;margin:0;padding:5px 6px;font-size:11.5px;">
+              </div>
+              <div class="row" style="justify-content:space-between;align-items:center;">
+                <span id="g-feedback" class="sub" style="font-size:11px;"></span>
+                <div class="row" style="gap:5px;">
+                  <button class="btn-ghost" style="padding:4px 8px;font-size:11px;" onclick="toggleGitConnectForm(false)">Cancel</button>
+                  <button class="btn" id="g-add" style="padding:4px 10px;font-size:11.5px;">Connect</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="gitboards-list"></div>
+
+            <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
               <div class="sub" style="margin-bottom:5px;text-transform:uppercase;letter-spacing:.05em;font-size:11px;">Team Channels</div>
               <div id="sangha-channels-bar"></div>
+            </div>
+
+            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
+              <div class="sub" style="margin-bottom:5px;text-transform:uppercase;letter-spacing:.05em;font-size:11px;color:var(--gold);">SpellWire v3 (Local)</div>
+              <div id="spellwire-repos-list"></div>
             </div>
           </div>
         </aside>
 
-        <div id="sangha-split-left" class="pane-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize Living Ensō pane (double-click to reset)"></div>
+        <div id="sangha-split-left" class="pane-resizer" role="separator" aria-orientation="vertical" tabindex="0" title="Drag to resize Remote Git Repos rail (double-click to reset)"></div>
 
-        <!-- Center Primary Pane: Team Feed / Monk Registry / Onboarding -->
-        <section class="sangha-pane sangha-pane-center" aria-label="Sangha Workspace">
+        <!-- Center Primary Stage: Living Ensō Sangha + Team Feed / Registry / Onboarding -->
+        <section class="sangha-pane sangha-pane-center" aria-label="Living Ensō Sangha Workspace">
           <div class="sangha-pane-hdr">
             <div class="sangha-subtabs" id="sangha-subtabs">
-              <button class="active" data-subtab="feed" onclick="setSanghaSubtab('feed')">Team Feed</button>
+              <button class="active" data-subtab="feed" onclick="setSanghaSubtab('feed')">&#10022; Living Ensō &amp; Feed</button>
               <button data-subtab="monks" onclick="setSanghaSubtab('monks')">Monk Registry</button>
               <button data-subtab="onboarding" onclick="setSanghaSubtab('onboarding')">Onboarding</button>
             </div>
             <span id="sangha-active-filter-pill" class="sub"></span>
           </div>
-          <div class="sangha-pane-body" id="sangha-center-body"></div>
+          <div class="sangha-pane-body" id="sangha-center-scroll">
+            <div id="sangha-enso-card" class="enso-card-split">
+              <div class="enso-stage" id="sangha-enso-stage"></div>
+              <div id="sangha-monk-detail" class="monk-card" style="margin-bottom:0;"></div>
+            </div>
+            <div id="sangha-center-body"></div>
+          </div>
           <div class="sangha-composer" id="sangha-composer">
             <div class="row" style="gap:6px;margin-bottom:6px;">
               <select id="sg-msg-channel" style="width:160px;margin:0;padding:5px 8px;font-size:12px;"></select>
@@ -1147,43 +1202,6 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
             <div id="sangha-vault-list"></div>
           </div>
         </aside>
-      </div>
-    </div>
-  </section>
-
-  <section id="tab-gitsync" class="tab-panel hidden">
-    <div class="grid-2">
-      <div class="card">
-        <h2>Connect a Git Sync Board (Cross-Machine / Team)</h2>
-        <div class="sub" style="margin-bottom:10px;">Append-only one-file-per-message JSON with secret scanning, plain <code>git pull</code>, and non-force <code>git push</code>.</div>
-        <label class="sub">Board Name</label>
-        <input id="g-name" placeholder="team-internal">
-        <label class="sub">Remote Git URL (optional — clones automatically)</label>
-        <input id="g-remote" placeholder="git@github.com:org/team-agent-board.git">
-        <label class="sub">Local Repo Path (optional — defaults to ~/.roshi-agent-board-mcp/git-boards/&lt;name&gt;)</label>
-        <input id="g-repo" placeholder="">
-        <div class="row">
-          <div style="flex:1">
-            <label class="sub">Bound Channels (comma-separated or *)</label>
-            <input id="g-channels" value="general">
-          </div>
-          <div style="width:120px">
-            <label class="sub">Auto-Sync (sec)</label>
-            <input id="g-auto" type="number" value="0" min="0">
-          </div>
-        </div>
-        <button class="btn" id="g-add">Connect Git Board</button>
-        <span id="g-feedback" class="sub" style="margin-left:8px;"></span>
-      </div>
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-          <h2 style="margin:0;">Connected Git Audit &amp; Federation Boards</h2>
-          <button class="btn-ghost" id="g-sync-all">Sync All Now</button>
-        </div>
-        <div id="gitboards-list"></div>
-        <h3 style="margin-top:16px;">SpellWire v3 Repositories (Auto-Discovered Locally)</h3>
-        <div class="sub" style="margin-bottom:8px;">Connect existing SpellWire internal or public message ledgers to import historical threads &amp; identities directly onto the Living Wire.</div>
-        <div id="spellwire-repos-list"></div>
       </div>
     </div>
   </section>
@@ -1782,7 +1800,7 @@ function handleStatClick(kind) {
   if (kind === 'tasks_open') { switchTab('tasks'); return; }
   if (kind === 'locks_active') { switchTab('resources'); return; }
   if (kind === 'subscriptions') { switchTab('subs'); return; }
-  if (kind === 'git_boards') { switchTab('gitsync'); return; }
+  if (kind === 'git_boards') { switchTab('sangha'); return; }
 }
 
 let _pendingScopeFilter = '';
@@ -2235,24 +2253,26 @@ function renderOverview(data) {
   `).join('') : '<div class="empty">No active subscriptions.</div>';
 
   const gbs = data.git_boards || [];
-  $('#gitboards-list').innerHTML = gbs.length ? gbs.map(gb => `
-    <div class="item">
-      <div class="meta">
-        <strong>${esc(gb.board_name)}</strong>
-        <span class="badge">${esc(gb.visibility)}</span>
-        <span class="badge">branch: ${esc(gb.branch)}</span>
-        ${gb.agent_export_mode && gb.agent_export_mode !== 'all' ? `<span class="badge b-standby">agents: ${esc(gb.agent_export_mode)}</span>` : ''}
-        ${gb.include_tasks === false ? `<span class="badge">tasks: off</span>` : ''}
-        ${gb.auto_sync_seconds ? `<span class="badge b-active">auto ${esc(gb.auto_sync_seconds)}s</span>` : '<span class="badge">manual</span>'}
-        <button class="btn" style="margin-left:auto;padding:4px 10px;font-size:11.5px;" onclick="openBoardInSangha('${esc(gb.board_name)}')">&#10022; Open Sangha</button>
-        <button class="btn-ghost" onclick="syncBoard('${esc(gb.board_name)}')">Sync Now</button>
+  $('#gitboards-list').innerHTML = gbs.length ? gbs.map(gb => {
+    const active = (_sanghaState.boardName ? gb.board_name === _sanghaState.boardName : gbs[0]?.board_name === gb.board_name);
+    const shortRemote = (gb.remote_url || '').replace(/^git@github\.com:/, '').replace(/\.git$/, '');
+    return `
+    <div class="repo-rail-card ${active ? 'active' : ''}" onclick="loadSanghaBoard('${esc(gb.board_name)}')">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:6px;">
+        <strong style="color:${active ? 'var(--gold)' : '#f8fafc'};font-size:12.5px;">${esc(gb.board_name)}</strong>
+        <button class="btn-ghost" style="padding:2px 7px;font-size:10.5px;" onclick="event.stopPropagation();syncBoard('${esc(gb.board_name)}')">&#8635;</button>
       </div>
-      <div class="sub">Path: <code>${esc(gb.repo_path)}</code></div>
-      ${gb.remote_url ? `<div class="sub">Remote: <code>${esc(gb.remote_url)}</code></div>` : ''}
-      <div class="sub">Channels: <code>${esc((gb.channels || []).join(', ') || 'explicit only')}</code>${(gb.resource_namespaces && gb.resource_namespaces.length) ? ` &bull; Knowledge: <code>${esc(gb.resource_namespaces.join(', '))}</code>` : ''} &bull; Last commit: <code>${esc((gb.last_commit || 'none').slice(0, 10))}</code> &bull; Synced: ${esc(gb.last_sync_at || 'never')}</div>
-      ${gb.last_error ? `<div class="sub" style="color:var(--red);">Error: ${esc(gb.last_error)}</div>` : ''}
-    </div>
-  `).join('') : '<div class="empty">No Git sync boards connected yet. Connect a private Git repo to sync across machines or your whole team with full Git auditability.</div>';
+      <div class="row" style="gap:4px;flex-wrap:wrap;margin:5px 0 4px;">
+        <span class="badge">${esc(gb.visibility)}</span>
+        <span class="badge">${esc(gb.branch)}</span>
+        ${gb.agent_export_mode && gb.agent_export_mode !== 'all' ? `<span class="badge b-standby">${esc(gb.agent_export_mode)}</span>` : ''}
+        ${gb.auto_sync_seconds ? `<span class="badge b-active">${esc(gb.auto_sync_seconds)}s</span>` : '<span class="badge">manual</span>'}
+      </div>
+      ${shortRemote ? `<div class="sub" style="font-size:11px;word-break:break-all;">${esc(shortRemote)}</div>` : ''}
+      <div class="sub" style="font-size:10.5px;margin-top:3px;"><code>${esc((gb.last_commit || 'local').slice(0, 7))}</code> &bull; ${esc((gb.channels || []).length)} ch</div>
+      ${gb.last_error ? `<div class="sub" style="color:var(--red);font-size:11px;margin-top:3px;">${esc(gb.last_error)}</div>` : ''}
+    </div>`;
+  }).join('') : '<div class="empty" style="font-size:12px;">No remote Git repos connected yet. Click <strong>+ Connect</strong> above to add one.</div>';
 
   renderContactsList(data.contacts || []);
   renderSpellwireRepos(data.spellwire_repos || [], data.git_boards || []);
@@ -3209,19 +3229,29 @@ $('#ag-enrich').onclick = async () => {
 };
 
 async function syncBoard(name) {
-  const r = await api('/api/git-boards/sync', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({board_name: name || '', direction: 'both'}),
-  });
-  $('#g-feedback').textContent = r.error ? ('Error: ' + r.error) : 'Synced!';
-  setTimeout(() => $('#g-feedback').textContent = '', 3000);
-  refresh();
+  const loader = $('#sangha-sync-loader');
+  if (loader) loader.classList.remove('hidden');
+  try {
+    const r = await api('/api/git-boards/sync', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({board_name: name || '', direction: 'both'}),
+    });
+    if ($('#g-feedback')) {
+      $('#g-feedback').textContent = r.error ? ('Error: ' + r.error) : 'Synced!';
+      setTimeout(() => { if ($('#g-feedback')) $('#g-feedback').textContent = ''; }, 3000);
+    }
+    await refresh();
+    await loadSanghaBoard(name || _sanghaState.boardName || '');
+  } finally {
+    if (loader) loader.classList.add('hidden');
+  }
 }
 $('#g-sync-all').onclick = () => syncBoard('');
 $('#g-add').onclick = async () => {
   const name = $('#g-name').value.trim();
   if (!name) return;
+  const nsRaw = ($('#g-namespaces')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
   const r = await api('/api/git-boards', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -3230,6 +3260,9 @@ $('#g-add').onclick = async () => {
       remote_url: $('#g-remote').value.trim(),
       repo_path: $('#g-repo').value.trim(),
       channels: $('#g-channels').value.split(',').map(s => s.trim()).filter(Boolean),
+      resource_namespaces: nsRaw,
+      agent_export_mode: $('#g-agent-mode')?.value || 'emissary_only',
+      include_tasks: false,
       auto_sync_seconds: parseInt($('#g-auto').value || '0', 10) || 0,
     }),
   });
@@ -3241,7 +3274,9 @@ $('#g-add').onclick = async () => {
     $('#g-repo').value = '';
     $('#g-feedback').textContent = 'Connected!';
     setTimeout(() => $('#g-feedback').textContent = '', 2500);
-    refresh();
+    toggleGitConnectForm(false);
+    await refresh();
+    await loadSanghaBoard(name);
   }
 };
 
@@ -3289,8 +3324,8 @@ const _sanghaState = {
   subtab: 'feed',
   activeNs: 'all',
   expandedKey: '',
-  leftW: 380,
-  rightW: 345,
+  leftW: 280,
+  rightW: 340,
   leftCollapsed: false,
   rightCollapsed: false,
   viewMode: 'normal',
@@ -3444,8 +3479,8 @@ function _wireSanghaSplitters() {
       window.addEventListener('mouseup', onUp);
     });
     el.addEventListener('dblclick', () => {
-      if (side === 'left') _sanghaState.leftW = 380;
-      else _sanghaState.rightW = 345;
+      if (side === 'left') _sanghaState.leftW = 280;
+      else _sanghaState.rightW = 340;
       _saveSanghaLayoutPrefs();
       _applySanghaLayout();
     });
@@ -3502,6 +3537,13 @@ function selectSanghaMonk(monkId) {
 function setSanghaNamespace(ns) {
   _sanghaState.activeNs = ns || 'all';
   renderSanghaVault();
+}
+
+function toggleGitConnectForm(forceVal) {
+  const el = $('#sangha-connect-form');
+  if (!el) return;
+  if (typeof forceVal === 'boolean') el.classList.toggle('hidden', !forceVal);
+  else el.classList.toggle('hidden');
 }
 
 function toggleLearnComposer(forceVal) {
@@ -3566,6 +3608,13 @@ function renderSangha() {
   renderSanghaChannels();
   renderSanghaCenter();
   renderSanghaVault();
+  if (_lastOverview) {
+    // Re-highlight active board card in left rail
+    document.querySelectorAll('#gitboards-list .repo-rail-card').forEach(card => {
+      const isAct = card.querySelector('strong')?.textContent === _sanghaState.boardName;
+      card.classList.toggle('active', !!isAct);
+    });
+  }
 }
 
 function renderSanghaEnso() {
@@ -3720,10 +3769,12 @@ function renderSanghaChannels() {
 
 function renderSanghaCenter() {
   const body = $('#sangha-center-body');
+  const ensoCard = $('#sangha-enso-card');
   const pill = $('#sangha-active-filter-pill');
   const comp = $('#sangha-composer');
   const d = _sanghaState.data;
   if (!body || !d) return;
+  if (ensoCard) ensoCard.classList.toggle('hidden', _sanghaState.subtab !== 'feed');
   if (comp) comp.classList.toggle('hidden', _sanghaState.subtab !== 'feed' || !d.board);
 
   if (_sanghaState.subtab === 'monks') {
