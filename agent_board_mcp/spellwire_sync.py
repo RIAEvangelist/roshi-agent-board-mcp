@@ -446,39 +446,3 @@ def export_spellwire_repo(
 
     return {"exported": exported, "blocked_secrets": blocked_secrets}
 
-
-def discover_local_spellwire_repos() -> list[dict[str, Any]]:
-    """Dynamically discover local SpellWire message repository checkouts under user home (zero hardcoded PII)."""
-    home = Path.home()
-    candidates = [
-        home / "Documents" / "ChatGPT" / "SpellWire" / ".spellwire-state" / "wire-repositories",
-        home / "SpellWire" / ".spellwire-state" / "wire-repositories",
-        home / "Documents" / "SpellWire" / ".spellwire-state" / "wire-repositories",
-    ]
-    found: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for base in candidates:
-        if not base.exists() or not base.is_dir():
-            continue
-        try:
-            for child in sorted(base.iterdir()):
-                if not child.is_dir():
-                    continue
-                resolved = str(child.resolve())
-                if resolved in seen:
-                    continue
-                if (child / ".git").exists() and is_spellwire_repo(child):
-                    seen.add(resolved)
-                    vis = "public" if "public" in child.name.lower() else "private"
-                    found.append(
-                        {
-                            "name": normalize_channel(child.name),
-                            "display_name": child.name,
-                            "repo_path": resolved,
-                            "visibility": vis,
-                            "format": "spellwire_v3",
-                        }
-                    )
-        except OSError:
-            continue
-    return found

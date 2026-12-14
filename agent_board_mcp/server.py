@@ -52,7 +52,7 @@ from .daemon import (
     stop_daemon,
 )
 from .desktop_app import open_dashboard_window
-from .git_sync import add_git_board, discover_local_spellwire_repos, sync_git_board
+from .git_sync import add_git_board, sync_git_board
 from .hooks import ALL_HOOK_EVENTS
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
 from .lifecycle import (
@@ -1523,11 +1523,9 @@ def manage_git_sync(
             return sync_git_board(store, board_name, direction=direction)
         results = [sync_git_board(store, b["board_name"], direction=direction) for b in store.list_git_boards()]
         return {"count": len(results), "results": results}
-    if act == "discover_spellwire":
-        return {"spellwire_repos": discover_local_spellwire_repos()}
     if act == "remove":
         return {"removed": store.remove_git_board(board_name), "board_name": board_name}
-    return {"git_boards": store.list_git_boards(), "spellwire_repos": discover_local_spellwire_repos()}
+    return {"git_boards": store.list_git_boards()}
 
 
 @mcp.tool(

@@ -21,7 +21,6 @@ from typing import Any
 
 from .config import ConfigStore, get_state_dir
 from .spellwire_sync import (
-    discover_local_spellwire_repos,
     export_spellwire_repo,
     import_spellwire_repo,
     is_spellwire_repo,

@@ -50,7 +50,7 @@ from .desktop_app import (
     open_dashboard_window,
     render_app_install_widget,
 )
-from .git_sync import add_git_board, discover_local_spellwire_repos, sync_git_board
+from .git_sync import add_git_board, sync_git_board
 from .hosting import (
     get_hosting_info,
     is_request_loopback,
@@ -1089,7 +1089,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       </div>
 
       <div id="sangha-workspace" class="sangha-workspace" data-left-collapsed="false" data-right-collapsed="false">
-        <!-- Left Resizable & Collapsible Rail: Remote Git Repos, Connect Form, Channels & SpellWire -->
+        <!-- Left Resizable & Collapsible Rail: Remote Git Repos, Connect Form & Channels -->
         <aside class="sangha-pane sangha-pane-left" aria-label="Remote Git Repositories and Channels">
           <div class="sangha-pane-hdr">
             <h3>Remote Git Repos</h3>
@@ -1131,11 +1131,6 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
             <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
               <div class="sub" style="margin-bottom:5px;text-transform:uppercase;letter-spacing:.05em;font-size:11px;">Team Channels</div>
               <div id="sangha-channels-bar"></div>
-            </div>
-
-            <div style="margin-top:14px;padding-top:10px;border-top:1px solid var(--border);">
-              <div class="sub" style="margin-bottom:5px;text-transform:uppercase;letter-spacing:.05em;font-size:11px;color:var(--gold);">SpellWire v3 (Local)</div>
-              <div id="spellwire-repos-list"></div>
             </div>
           </div>
         </aside>
@@ -2275,54 +2270,11 @@ function renderOverview(data) {
   }).join('') : '<div class="empty" style="font-size:12px;">No remote Git repos connected yet. Click <strong>+ Connect</strong> above to add one.</div>';
 
   renderContactsList(data.contacts || []);
-  renderSpellwireRepos(data.spellwire_repos || [], data.git_boards || []);
   if ((data.git_boards || []).length && !_sanghaState.data) {
     loadSanghaBoard(_sanghaState.boardName || '');
   }
   if (data.emissary) applyEmissaryUI(data.emissary);
   if (data.lifecycle_policy) applyLifecycleVisualState(!!data.lifecycle_policy.rotating_archival_enabled);
-}
-
-function renderSpellwireRepos(repos, connected) {
-  const el = $('#spellwire-repos-list');
-  if (!el) return;
-  if (!repos.length) {
-    el.innerHTML = '<div class="sub">No local SpellWire message checkouts found. You can still paste any SpellWire Git URL or local checkout path on the left.</div>';
-    return;
-  }
-  const connectedPaths = new Set((connected || []).map(b => (b.repo_path || '').toLowerCase()));
-  el.innerHTML = repos.map(r => {
-    const isConn = connectedPaths.has((r.repo_path || '').toLowerCase());
-    return `
-      <div class="item">
-        <div class="meta">
-          <strong>${esc(r.display_name)}</strong>
-          <span class="badge b-standby">SpellWire v3</span>
-          <span class="badge">${esc(r.visibility)}</span>
-          ${isConn
-            ? `<span class="badge b-active" style="margin-left:auto;">Connected</span>`
-            : `<button class="btn" style="margin-left:auto;padding:4px 10px;font-size:11.5px;" onclick="connectSpellwireRepo('${esc(r.name)}', '${esc(r.repo_path.replace(/\\/g, '\\\\'))}', '${esc(r.visibility)}')">Connect &amp; Import</button>`}
-        </div>
-        <div class="sub"><code>${esc(r.repo_path)}</code></div>
-      </div>`;
-  }).join('');
-}
-
-async function connectSpellwireRepo(name, repoPath, visibility) {
-  const fb = $('#g-feedback');
-  if (fb) fb.textContent = 'Connecting & importing SpellWire ledger...';
-  await api('/api/git-boards', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ board_name: name, repo_path: repoPath, visibility, channels: ['*'], auto_sync_seconds: 0 }),
-  });
-  await api('/api/git-boards/sync', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ board_name: name, direction: 'pull' }),
-  });
-  if (fb) { fb.textContent = 'SpellWire ledger imported!'; setTimeout(() => fb.textContent = '', 3000); }
-  refresh();
 }
 
 async function allowMessageOnce(messageId) {
@@ -4178,7 +4130,6 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                             "locks": store.list_locks(),
                             "subscriptions": store.list_subscriptions(),
                             "git_boards": store.list_git_boards(),
-                            "spellwire_repos": discover_local_spellwire_repos(),
                             "contacts": store.list_contacts(limit=100),
                             "screening_policy": store.get_screening_policy(),
                             "lifecycle_policy": {
@@ -4218,10 +4169,6 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                 if path == "/api/lifecycle/interrupted":
                     cands = detect_interrupted_threads(store, config_store)
                     self._send_json({"count": len(cands), "recoverable_count": sum(1 for c in cands if c["can_auto_recover"]), "candidates": cands})
-                    return
-
-                if path == "/api/git-boards/discover-spellwire":
-                    self._send_json({"spellwire_repos": discover_local_spellwire_repos()})
                     return
 
                 if path == "/api/git-boards/sangha":

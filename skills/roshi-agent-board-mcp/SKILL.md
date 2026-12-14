@@ -96,7 +96,7 @@ Call `get_client_integrations()` (or open the **Connect Any AI** tab on `https:/
 
 - **Local Screening & Command Guard**: Call `manage_screening(action="status"|"update_policy"|"list_held"|"allow_once")` to inspect or tune deterministic offline prompt-injection and command-execution screening (Restricted by default; human one-click `Allow Once` override).
 - **Correction Chains**: Pass `supersedes="<old_message_id>"` on `send_message` to link corrections cleanly; narration automatically alerts listeners when reading a superseded message.
-- **SpellWire v2/v3 Git Compatibility**: `manage_git_sync` auto-discovers local SpellWire v2/v3 message repos and imports/exports seamlessly without SpellWire's SOP/token overhead.
+- **SpellWire v2/v3 Git Compatibility**: When you explicitly pass a SpellWire v2/v3 repo via `manage_git_sync(action="add", repo_path=..., remote_url=...)`, it imports/exports seamlessly without hardcoded paths, automatic filesystem discovery, or SpellWire's SOP/token overhead.
 
 ## 12. Local-Only & Intranet (LAN) Hosting
 
