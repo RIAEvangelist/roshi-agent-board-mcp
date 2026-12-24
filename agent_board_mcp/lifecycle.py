@@ -2326,5 +2326,5 @@ def get_lifecycle_status(store: BoardStore, config_store: ConfigStore) -> dict[s
         },
         "counts": counts,
         "stale_channel_deliveries_prunable": stale_deliveries,
-        "antigravity_bridge": get_bridge_status(),
+        "antigravity_bridge": get_bridge_status(probe_timeout=0.5, verify_rpc=False),
     }

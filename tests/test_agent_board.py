@@ -1773,6 +1773,310 @@ class AgentBoardTests(unittest.TestCase):
         windowed = store_a.list_messages_for_git_board("acks-board", channels=["eng"], limit=3)
         self.assertEqual([m["message_id"] for m in windowed], latest_mids[-3:])
 
+    def test_cli_incarnate_fast_lifecycle_clients_and_schema_cache(self) -> None:
+        import io
+        import socket
+        import sys
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        from agent_board_mcp import __version__, cli, server as board_server
+        from agent_board_mcp.antigravity_bridge import (
+            detect_antigravity_schema_cache_status,
+            get_bridge_status,
+        )
+        from agent_board_mcp.clients import get_client_snippets
+        from agent_board_mcp.lifecycle import get_lifecycle_status
+        from agent_board_mcp.store import utc_now
+
+        # 1. CLI `incarnate` and alias `incarnate-worker` direct delegation + flag parsing
+        captured_calls: list[dict] = []
+
+        def _fake_incarnate(store_arg, cs_arg, **kwargs):
+            captured_calls.append(kwargs)
+            return {
+                "status": "incarnated",
+                "worker_id": "ag-cli-worker-1",
+                "worker_title": f"🤖 {kwargs['title']}",
+                "linked_task_id": "task-cli-1",
+            }
+
+        for subcmd in ("incarnate", "incarnate-worker"):
+            buf = io.StringIO()
+            with (
+                patch("agent_board_mcp.cli.BoardStore", return_value=self.store),
+                patch("agent_board_mcp.cli.ConfigStore", return_value=self.cfg_store),
+                patch("agent_board_mcp.cli.incarnate_worker", side_effect=_fake_incarnate),
+                redirect_stdout(buf),
+            ):
+                rc = cli.main(
+                    [
+                        subcmd,
+                        "--title",
+                        "CLI Worker Test",
+                        "--goal",
+                        "Verify CLI incarnate delegation",
+                        "--parent",
+                        "codex-parent",
+                        "--project",
+                        "roshi-agent-board-mcp",
+                        "--project-id",
+                        "proj-uuid-123",
+                        "--workspace",
+                        "/tmp/ws",
+                        "--reference-agent",
+                        "ag-ref-1",
+                        "--model",
+                        "flash",
+                        "--reply-channel",
+                        "twin-updates",
+                        "--priority",
+                        "high",
+                        "--idle-minutes",
+                        "12.5",
+                        "--context",
+                        "Short context",
+                        "--files",
+                        "a.py, b.py",
+                        "--files",
+                        "c.py",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "incarnated")
+            self.assertEqual(payload["worker_id"], "ag-cli-worker-1")
+
+        self.assertEqual(len(captured_calls), 2)
+        c0 = captured_calls[0]
+        self.assertEqual(c0["parent_agent_id"], "codex-parent")
+        self.assertEqual(c0["project_name"], "roshi-agent-board-mcp")
+        self.assertEqual(c0["project_id"], "proj-uuid-123")
+        self.assertEqual(c0["workspace_path"], "/tmp/ws")
+        self.assertEqual(c0["reference_agent_id"], "ag-ref-1")
+        self.assertEqual(c0["model"], "flash")
+        self.assertEqual(c0["reply_channel"], "twin-updates")
+        self.assertEqual(c0["priority"], "high")
+        self.assertEqual(c0["idle_delete_minutes"], 12.5)
+        self.assertEqual(c0["context_summary"], "Short context")
+        self.assertEqual(c0["files"], ["a.py", "b.py", "c.py"])
+
+        # CLI HTTPS daemon fallback when local bridge is unavailable
+        self.cfg_store.update(daemon_token="rsh_test_token")
+        seen_req: dict = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps({"status": "incarnated", "worker_id": "ag-http-1"}).encode("utf-8")
+
+        def _fake_urlopen(req, timeout=15.0):
+            seen_req["url"] = req.full_url
+            seen_req["auth"] = req.get_header("Authorization")
+            seen_req["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        buf_fb = io.StringIO()
+        with (
+            patch("agent_board_mcp.cli.BoardStore", return_value=self.store),
+            patch("agent_board_mcp.cli.ConfigStore", return_value=self.cfg_store),
+            patch("agent_board_mcp.cli.incarnate_worker", return_value={"status": "bridge_unavailable", "reason": "no env"}),
+            patch("agent_board_mcp.cli._urlopen_local", side_effect=_fake_urlopen),
+            redirect_stdout(buf_fb),
+        ):
+            rc_fb = cli.main(["incarnate", "--title", "HTTP Fallback", "--goal", "Use daemon", "--parent", "hermes-1", "--json"])
+        self.assertEqual(rc_fb, 0)
+        fb_json = json.loads(buf_fb.getvalue())
+        self.assertEqual(fb_json["status"], "incarnated")
+        self.assertEqual(fb_json["transport"], "daemon_http")
+        self.assertTrue(seen_req["url"].endswith("/api/lifecycle/incarnate-worker"))
+        self.assertEqual(seen_req["auth"], "Bearer rsh_test_token")
+        self.assertEqual(seen_req["body"]["parent_agent_id"], "hermes-1")
+
+        # Failed fallback returns exit code 1 with structured JSON
+        buf_err = io.StringIO()
+        with (
+            patch("agent_board_mcp.cli.BoardStore", return_value=self.store),
+            patch("agent_board_mcp.cli.ConfigStore", return_value=self.cfg_store),
+            patch("agent_board_mcp.cli.incarnate_worker", return_value={"status": "bridge_unavailable"}),
+            patch("agent_board_mcp.cli._urlopen_local", side_effect=OSError("refused")),
+            redirect_stdout(buf_err),
+        ):
+            rc_err = cli.main(["incarnate", "--title", "Offline", "--goal", "Fail cleanly", "--json"])
+        self.assertEqual(rc_err, 1)
+        self.assertEqual(json.loads(buf_err.getvalue())["status"], "bridge_unavailable")
+
+        # Verify run_cli.py exposes incarnate --help cleanly
+        cli_help = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent.parent / "run_cli.py"), "incarnate", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(cli_help.returncode, 0)
+        for flag in ("--title", "--goal", "--parent", "--project-id", "--reference-agent", "--idle-minutes", "--files", "--json"):
+            self.assertIn(flag, cli_help.stdout)
+
+        # 2. Fast TCP bridge status probe + single-SQL list_lifecycle_summary + <200ms get_lifecycle_status
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        port = srv.getsockname()[1]
+        try:
+            with (
+                patch(
+                    "agent_board_mcp.antigravity_bridge.get_antigravity_env",
+                    return_value={"ls_address": f"127.0.0.1:{port}", "csrf_token": "tok", "source": "env"},
+                ),
+                patch(
+                    "agent_board_mcp.antigravity_bridge.list_antigravity_conversations",
+                    side_effect=AssertionError("Default get_bridge_status() MUST NOT block on ListConversations"),
+                ),
+            ):
+                t0 = time.perf_counter()
+                st = get_lifecycle_status(self.store, self.cfg_store)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertTrue(st["antigravity_bridge"]["available"])
+                self.assertTrue(st["antigravity_bridge"]["reachable"])
+                self.assertEqual(st["antigravity_bridge"]["probe"], "tcp")
+                self.assertLess(elapsed_ms, 200.0)
+
+            # localhost prefers IPv4 127.0.0.1 first (avoids 500ms Windows ::1 fallback stall)
+            with patch(
+                "agent_board_mcp.antigravity_bridge.get_antigravity_env",
+                return_value={"ls_address": f"localhost:{port}", "csrf_token": "tok", "source": "env"},
+            ):
+                t_lh = time.perf_counter()
+                st_lh = get_bridge_status(probe_timeout=0.5)
+                lh_ms = (time.perf_counter() - t_lh) * 1000.0
+                self.assertTrue(st_lh["reachable"])
+                self.assertLess(lh_ms, 200.0)
+
+            # verify_rpc=True enforces short <= 0.8s timeout
+            seen_timeouts: list[float] = []
+            with (
+                patch(
+                    "agent_board_mcp.antigravity_bridge.get_antigravity_env",
+                    return_value={"ls_address": f"127.0.0.1:{port}", "csrf_token": "tok", "source": "env"},
+                ),
+                patch(
+                    "agent_board_mcp.antigravity_bridge.list_antigravity_conversations",
+                    side_effect=lambda **kw: seen_timeouts.append(kw["timeout"]) or {"conversations": []},
+                ),
+            ):
+                st_rpc = get_bridge_status(probe_timeout=5.0, verify_rpc=True)
+                self.assertTrue(st_rpc["reachable"])
+                self.assertEqual(st_rpc["probe"], "rpc")
+                self.assertEqual(seen_timeouts, [0.8])
+        finally:
+            srv.close()
+
+        # Closed port fails fast cleanly
+        with patch(
+            "agent_board_mcp.antigravity_bridge.get_antigravity_env",
+            return_value={"ls_address": f"127.0.0.1:{port}", "csrf_token": "tok", "source": "env"},
+        ):
+            st_closed = get_bridge_status(probe_timeout=0.3)
+            self.assertFalse(st_closed["reachable"])
+
+        # Seed mixed lifecycle rows & verify list_lifecycle_summary() uses exactly 1 SELECT query
+        self.store.register_agent("lc-star", status="idle")
+        self.store.update_agent_lifecycle("lc-star", protected=True, lifecycle_state="starred", awaiting_human_review=True)
+        self.store.register_agent("lc-mark", status="idle")
+        self.store.update_agent_lifecycle("lc-mark", lifecycle_state="marked_archive")
+        self.store.register_agent("lc-reinc", status="active")
+        self.store.update_agent_lifecycle("lc-reinc", lifecycle_state="reincarnated", reincarnated_at=utc_now())
+        self.store.register_agent("lc-arch", status="archived")
+        self.store.update_agent_lifecycle("lc-arch", lifecycle_state="archived")
+        self.store.register_agent("lc-sub", status="idle", is_subagent=True)
+
+        select_queries: list[str] = []
+        orig_connect = self.store._connect
+
+        class _CountingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._conn = self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def execute(self, sql, *args, **kwargs):
+                if sql.strip().upper().startswith("SELECT"):
+                    select_queries.append(sql)
+                return self._conn.execute(sql, *args, **kwargs)
+
+        with patch.object(self.store, "_connect", side_effect=lambda: _CountingConn(orig_connect())):
+            summary = self.store.list_lifecycle_summary()
+        self.assertEqual(len(select_queries), 1, f"Expected 1 SQL SELECT, got {len(select_queries)}")
+        self.assertEqual(summary["total_agents"], 4)
+        self.assertEqual(summary["active_or_standby"], 1)
+        self.assertEqual(summary["idle"], 2)
+        self.assertEqual(summary["starred"], 1)
+        self.assertEqual(summary["marked_archive"], 1)
+        self.assertEqual(summary["reincarnated_active_badge"], 1)
+        self.assertEqual(summary["archived"], 1)
+        self.assertEqual(summary["awaiting_human_review"], 1)
+
+        # 3. Cross-AI client snippets include 1-line 🤖 worker examples for all hosts
+        snips = get_client_snippets(config_store=self.cfg_store)
+        self.assertIn("incarnate", snips["incarnate_worker_cli"])
+        self.assertIn("incarnate_worker", snips["clients"]["antigravity"]["incarnate_worker_mcp"])
+        self.assertIn("--parent codex-", snips["clients"]["codex"]["incarnate_worker_cli"])
+        self.assertIn("--parent claude-", snips["clients"]["claude_code"]["incarnate_worker_cli"])
+        self.assertIn("--parent hermes-", snips["clients"]["hermes"]["incarnate_worker_cli"])
+        self.assertIn("/api/lifecycle/incarnate-worker", snips["clients"]["http_sse_and_scripts"]["curl_incarnate_worker"])
+
+        # 4. Non-intrusive stale Antigravity MCP schema cache detection + board_doctor() + version sync
+        missing_root = self.tmp_dir / "no_mcp_here"
+        self.assertEqual(detect_antigravity_schema_cache_status(missing_root)["status"], "not_detected")
+
+        stale_root = self.tmp_dir / "mcp_stale"
+        stale_dir = stale_root / "roshi-agent-board-mcp_roshi-agent-board-mcp"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "board_doctor.json").write_text("{}", encoding="utf-8")
+        stale_res = detect_antigravity_schema_cache_status(stale_root)
+        self.assertTrue(stale_res["stale"])
+        self.assertEqual(stale_res["status"], "stale")
+        self.assertEqual(stale_res["missing_tools"], ["manage_thread_lifecycle"])
+        self.assertIn("manage_thread_lifecycle.json", stale_res["hint"])
+
+        (stale_dir / "manage_thread_lifecycle.json").write_text("{}", encoding="utf-8")
+        ok_res = detect_antigravity_schema_cache_status(stale_root)
+        self.assertFalse(ok_res["stale"])
+        self.assertEqual(ok_res["status"], "ok")
+
+        with (
+            patch.object(board_server, "store", self.store),
+            patch.object(board_server, "config_store", self.cfg_store),
+            patch.object(board_server, "detect_antigravity_schema_cache_status", return_value=stale_res),
+            patch.object(board_server, "daemon_health", return_value={"running": False}),
+        ):
+            doc = board_server.board_doctor()
+        self.assertEqual(doc["antigravity_schema_cache"], stale_res)
+        self.assertEqual(doc["version"], __version__)
+
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertEqual(json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"], __version__)
+        srv_meta = json.loads((repo_root / "server.json").read_text(encoding="utf-8"))
+        self.assertEqual(srv_meta["version"], __version__)
+        self.assertEqual(srv_meta["packages"][0]["version"], __version__)
+        self.assertEqual(json.loads((repo_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"], __version__)
+        mkt = json.loads((repo_root / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
+        self.assertEqual(mkt["metadata"]["version"], __version__)
+        self.assertEqual(mkt["plugins"][0]["version"], __version__)
+        self.assertEqual(json.loads((repo_root / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"], __version__)
+        self.assertIn(f'version = "{__version__}"', (repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

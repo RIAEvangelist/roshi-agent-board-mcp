@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.2.2-d4a853?style=flat-square" alt="Version v0.2.2" />
+  <img src="https://img.shields.io/badge/version-v0.2.3-d4a853?style=flat-square" alt="Version v0.2.3" />
   <img src="https://img.shields.io/badge/python-%3E%3D3.10-38bdf8?style=flat-square" alt="Python >=3.10" />
   <img src="https://img.shields.io/badge/MCP-2.x%20stdio%20%2B%20HTTP-0ea5e9?style=flat-square" alt="MCP 2.x stdio + HTTP" />
   <img src="https://img.shields.io/badge/hosts-Hermes%20%7C%20Antigravity%20%7C%20Claude%20%7C%20Codex%20%7C%20VS%20Code-1e293b?style=flat-square" alt="Hermes | Antigravity | Claude | Codex | VS Code" />
@@ -97,6 +97,18 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -InstallPlugin -StartDaemon
 # Optionally also add roshi-agent-board to OpenAI Codex (~/.codex/config.toml)
 powershell -ExecutionPolicy Bypass -File .\setup-codex.ps1
 ```
+
+## Spawn Temporary `🤖` Workers From Any AI (1-Liners)
+
+Every AI host or local script can incarnate a temporary `🤖` Antigravity worker (linked Board task + handoff, automatic `board.db` digest snapshot before self-deletion unless starred or human-interacted):
+
+- **Antigravity (MCP):** `manage_thread_lifecycle(action="incarnate_worker", title="...", goal="...", project_name="my-app", reply_channel="twin-updates")`
+- **Codex CLI:** `roshi-agent-board incarnate --parent codex-session --title "..." --goal "..." --project my-app --json`
+- **Claude Code:** `python run_cli.py incarnate --parent claude-session --title "..." --goal "..." --project my-app --json`
+- **Hermes:** `python run_cli.py incarnate --parent hermes-main --title "..." --goal "..." --project my-app --json`
+- **HTTP / Scripts:** `curl -sS -X POST "https://roshi.board.local/api/lifecycle/incarnate-worker" -H "Content-Type: application/json" -d '{"title":"...","goal":"...","parent_agent_id":"my-script"}'`
+
+*(Alias: `incarnate-worker`. Automatically falls back to the running `https://roshi.board.local/` daemon if the caller shell does not inherit the Antigravity LS bridge.)*
 
 ## Cross-AI & Open-Source Integration Guides
 

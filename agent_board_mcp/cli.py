@@ -13,10 +13,16 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .antigravity_bridge import build_handoff_prompt, create_antigravity_conversation
+from .antigravity_bridge import (
+    build_handoff_prompt,
+    create_antigravity_conversation,
+    detect_antigravity_schema_cache_status,
+)
 from .avatars import (
     build_avatar_prompt,
     generate_agent_avatar,
@@ -27,6 +33,7 @@ from .avatars import (
 from .clients import get_client_snippets
 from .config import CANONICAL_DAEMON_HOSTNAME, ConfigStore
 from .daemon import (
+    _urlopen_local,
     daemon_health,
     dispatch_side_effects,
     run_daemon_foreground,
@@ -36,7 +43,8 @@ from .daemon import (
 from .desktop_app import install_local_desktop_app, open_dashboard_window
 from .git_sync import add_git_board, sync_git_board
 from .hooks import handle_hook_payload
-from .hosting import get_hosting_info, set_hosting_mode
+from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
+from .lifecycle import incarnate_worker
 from .store import BoardStore
 from .waiter import wait_for_events
 
@@ -44,6 +52,45 @@ from .waiter import wait_for_events
 def _print_json(data: Any) -> None:
     sys.stdout.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def _incarnate_via_daemon(cs: ConfigStore, payload: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
+    cfg = cs.load()
+    hcfg = load_hosting_config(cs.path.parent)
+    token = str(hcfg.get("bearer_token") or cfg.daemon_token or "").strip()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    raw_body = json.dumps(payload).encode("utf-8")
+    errors: list[str] = []
+    for base in cfg.candidate_daemon_urls():
+        url = f"{base}/api/lifecycle/incarnate-worker"
+        req = urllib.request.Request(url, data=raw_body, method="POST", headers=headers)
+        try:
+            with _urlopen_local(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                if isinstance(data, dict):
+                    data.setdefault("transport", "daemon_http")
+                    data.setdefault("daemon_url", base)
+                    return data
+        except urllib.error.HTTPError as exc:
+            err_raw = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+            try:
+                parsed = json.loads(err_raw)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("transport", "daemon_http")
+                    parsed.setdefault("http_status", exc.code)
+                    return parsed
+            except Exception:
+                pass
+            errors.append(f"{base}: HTTP {exc.code}")
+        except Exception as exc:
+            errors.append(f"{base}: {exc}")
+    return {
+        "status": "bridge_unavailable",
+        "reason": "Antigravity ConversationService bridge is unavailable locally and daemon fallback failed.",
+        "fallback_errors": errors,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,6 +152,26 @@ def main(argv: list[str] | None = None) -> int:
     p_spawn.add_argument("handoff_id")
     p_spawn.add_argument("--model", default="flash")
     p_spawn.add_argument("--project-id", default="")
+
+    p_inc = sub.add_parser(
+        "incarnate",
+        aliases=["incarnate-worker"],
+        help="Spawn a temporary 🤖 Antigravity worker with linked Board task & digest snapshot",
+    )
+    p_inc.add_argument("--title", required=True, help="Concise worker task title")
+    p_inc.add_argument("--goal", required=True, help="Detailed goal and completion criteria")
+    p_inc.add_argument("--parent", default="", help="Parent agent_id or @alias (defaults to 'human')")
+    p_inc.add_argument("--project", default="", help="Project name metadata")
+    p_inc.add_argument("--project-id", default="", help="Optional Antigravity project UUID")
+    p_inc.add_argument("--workspace", default="", help="Workspace directory path")
+    p_inc.add_argument("--reference-agent", default="", help="Optional reference agent_id/@alias for transcript context")
+    p_inc.add_argument("--model", default="", help="Optional model override (defaults to configured reincarnate_model)")
+    p_inc.add_argument("--reply-channel", default="", help="Optional Board #channel to report results to")
+    p_inc.add_argument("--priority", default="normal", choices=["low", "normal", "high", "urgent"])
+    p_inc.add_argument("--idle-minutes", type=float, default=None, help="Idle minutes before digest snapshot & self-delete")
+    p_inc.add_argument("--context", default="", help="Shared context summary passed to the worker")
+    p_inc.add_argument("--files", action="append", default=[], help="Relevant file path(s) (repeatable or comma-separated)")
+    p_inc.add_argument("--json", action="store_true", help="Emit structured JSON output (default)")
 
     p_search = sub.add_parser("search", help="Full-text search across the board")
     p_search.add_argument("query", nargs="+")
@@ -207,7 +274,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "doctor":
-        _print_json({"stats": store.get_stats(), "daemon": daemon_health(cs)})
+        _print_json(
+            {
+                "stats": store.get_stats(),
+                "daemon": daemon_health(cs),
+                "antigravity_schema_cache": detect_antigravity_schema_cache_status(),
+            }
+        )
         return 0
 
     if args.cmd == "clients":
@@ -307,6 +380,47 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_json({"status": "spawned", "spawned_conversation_id": conv_id, "handoff": updated})
         return 0
+
+    if args.cmd in ("incarnate", "incarnate-worker"):
+        files_list = [part.strip() for raw in (args.files or []) for part in raw.split(",") if part.strip()] or None
+        res = incarnate_worker(
+            store,
+            cs,
+            title=args.title,
+            goal=args.goal,
+            parent_agent_id=args.parent,
+            context_summary=args.context,
+            files=files_list,
+            project_name=args.project,
+            project_id=args.project_id,
+            workspace_path=args.workspace,
+            reference_agent_id=args.reference_agent,
+            model=args.model,
+            reply_channel=args.reply_channel,
+            priority=args.priority,
+            idle_delete_minutes=args.idle_minutes,
+        )
+        if res.get("status") == "bridge_unavailable":
+            res = _incarnate_via_daemon(
+                cs,
+                {
+                    "title": args.title,
+                    "goal": args.goal,
+                    "parent_agent_id": args.parent or "human",
+                    "context_summary": args.context,
+                    "files": files_list,
+                    "project_name": args.project,
+                    "project_id": args.project_id,
+                    "workspace_path": args.workspace,
+                    "reference_agent_id": args.reference_agent,
+                    "model": args.model,
+                    "reply_channel": args.reply_channel,
+                    "priority": args.priority,
+                    "idle_delete_minutes": args.idle_minutes,
+                },
+            )
+        _print_json(res)
+        return 0 if res.get("status") == "incarnated" else 1
 
     if args.cmd == "search":
         _print_json(store.search(" ".join(args.query)))

@@ -3706,15 +3706,30 @@ class BoardStore:
 
     def list_lifecycle_summary(self) -> dict[str, int]:
         with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_agents,
+                    COALESCE(SUM(CASE WHEN status IN ('active','standby','busy') THEN 1 ELSE 0 END), 0) AS active_or_standby,
+                    COALESCE(SUM(CASE WHEN status = 'idle' THEN 1 ELSE 0 END), 0) AS idle,
+                    COALESCE(SUM(CASE WHEN protected = 1 OR lifecycle_state = 'starred' THEN 1 ELSE 0 END), 0) AS starred,
+                    COALESCE(SUM(CASE WHEN lifecycle_state = 'marked_archive' THEN 1 ELSE 0 END), 0) AS marked_archive,
+                    COALESCE(SUM(CASE WHEN reincarnated_at != '' THEN 1 ELSE 0 END), 0) AS reincarnated_active_badge,
+                    COALESCE(SUM(CASE WHEN status = 'archived' OR lifecycle_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived,
+                    COALESCE(SUM(CASE WHEN awaiting_human_review = 1 THEN 1 ELSE 0 END), 0) AS awaiting_human_review
+                FROM agents
+                WHERE is_subagent = 0
+                """
+            ).fetchone()
             return {
-                "total_agents": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0").fetchone()[0],
-                "active_or_standby": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND status IN ('active','standby','busy')").fetchone()[0],
-                "idle": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND status = 'idle'").fetchone()[0],
-                "starred": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND (protected = 1 OR lifecycle_state = 'starred')").fetchone()[0],
-                "marked_archive": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND lifecycle_state = 'marked_archive'").fetchone()[0],
-                "reincarnated_active_badge": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND reincarnated_at != ''").fetchone()[0],
-                "archived": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND (status = 'archived' OR lifecycle_state = 'archived')").fetchone()[0],
-                "awaiting_human_review": conn.execute("SELECT COUNT(*) FROM agents WHERE is_subagent = 0 AND awaiting_human_review = 1").fetchone()[0],
+                "total_agents": int(row["total_agents"] or 0),
+                "active_or_standby": int(row["active_or_standby"] or 0),
+                "idle": int(row["idle"] or 0),
+                "starred": int(row["starred"] or 0),
+                "marked_archive": int(row["marked_archive"] or 0),
+                "reincarnated_active_badge": int(row["reincarnated_active_badge"] or 0),
+                "archived": int(row["archived"] or 0),
+                "awaiting_human_review": int(row["awaiting_human_review"] or 0),
             }
 
     def _stale_channel_delivery_where(self, idle_hours: float = 2.0) -> tuple[str, list[Any]]:

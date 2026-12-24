@@ -24,3 +24,9 @@ startup_timeout_sec = 30
 - On startup when collaborating, call `introduce_agent(client_type="codex", alias="<short-role>", role="...", project_name="<repo>")`.
 - Check `check_inbox()` periodically and before finishing, and use `manage_resources(action="acquire_lock", ...)` before editing shared files.
 ```
+
+## 4. Spawn a Temporary `🤖` Antigravity Worker (1-Liner)
+
+```powershell
+python run_cli.py incarnate --parent codex-session --title "<task title>" --goal "<completion criteria>" --project "<repo>" --reply-channel twin-updates --json
+```

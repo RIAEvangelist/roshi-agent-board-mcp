@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -136,22 +138,132 @@ def is_conversation_service_available(*, allow_bridge_file: bool = True) -> bool
     return bool(env["ls_address"] and env["csrf_token"])
 
 
-def get_bridge_status() -> dict[str, Any]:
-    """Return safe, secret-free bridge status for diagnostics and UI."""
+def _parse_addr_host_port(addr: str) -> tuple[str, int] | None:
+    raw = (addr or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        host = (parsed.hostname or "").strip()
+        port = parsed.port
+        if not host or port is None or port <= 0 or port > 65535:
+            return None
+        return (host, int(port))
+    except Exception:
+        return None
+
+
+def get_bridge_status(*, probe_timeout: float = 0.5, verify_rpc: bool = False) -> dict[str, Any]:
+    """Return safe, secret-free bridge status for diagnostics and UI.
+
+    Uses a fast non-blocking TCP reachability probe (<= 0.8s) by default so
+    `/api/lifecycle/status` never blocks on multi-second `ListConversations` RPCs.
+    Pass `verify_rpc=True` to perform a short-timeout RPC check explicitly.
+    """
     env = get_antigravity_env(allow_bridge_file=True)
     available = bool(env["ls_address"] and env["csrf_token"])
+    eff_timeout = max(0.05, min(float(probe_timeout), 0.8))
     reachable = False
+    probe_mode = "rpc" if verify_rpc else "tcp"
     if available:
-        try:
-            list_antigravity_conversations(page_size=1, include_archived=False)
-            reachable = True
-        except Exception:
-            reachable = False
+        if verify_rpc:
+            try:
+                list_antigravity_conversations(page_size=1, include_archived=False, timeout=eff_timeout)
+                reachable = True
+            except Exception:
+                reachable = False
+        else:
+            target = _parse_addr_host_port(env["ls_address"])
+            if target is not None:
+                host, port = target
+                # On Windows, 'localhost' resolves to ::1 before 127.0.0.1 and burns the full
+                # timeout before falling back to IPv4 where Antigravity LS listens.
+                candidates = [("127.0.0.1", port), ("::1", port)] if host.lower() == "localhost" else [(host, port)]
+                for cand in candidates:
+                    try:
+                        with socket.create_connection(cand, timeout=eff_timeout):
+                            reachable = True
+                            break
+                    except OSError:
+                        continue
     return {
         "available": available,
         "reachable": reachable,
         "source": env["source"],
         "supported_host": "antigravity",
+        "probe": probe_mode,
+    }
+
+
+def detect_antigravity_schema_cache_status(
+    mcp_root: Path | None = None,
+    *,
+    expected_tools: tuple[str, ...] = ("manage_thread_lifecycle",),
+) -> dict[str, Any]:
+    """Non-intrusively inspect Antigravity's local MCP schema cache for stale tool definitions.
+
+    Read-only check: returns `status='not_detected'` cleanly when Antigravity's MCP cache
+    folder is absent (e.g., Codex/Claude/Hermes-only machines). Flags `stale=True` when
+    a cached `roshi-agent-board-mcp` directory is missing expected schema JSON files such as
+    `manage_thread_lifecycle.json`.
+    """
+    root = mcp_root or (Path.home() / ".gemini" / "antigravity" / "mcp")
+    try:
+        if not root.exists() or not root.is_dir():
+            return {
+                "status": "not_detected",
+                "stale": False,
+                "cache_dirs": [],
+                "missing_tools": [],
+                "missing_files": [],
+                "hint": "",
+            }
+        cache_dirs = sorted(
+            p for p in root.iterdir() if p.is_dir() and "roshi-agent-board-mcp" in p.name.lower()
+        )
+    except OSError:
+        return {
+            "status": "unavailable",
+            "stale": False,
+            "cache_dirs": [],
+            "missing_tools": [],
+            "missing_files": [],
+            "hint": "",
+        }
+
+    if not cache_dirs:
+        return {
+            "status": "not_detected",
+            "stale": False,
+            "cache_dirs": [],
+            "missing_tools": [],
+            "missing_files": [],
+            "hint": "",
+        }
+
+    missing_set: set[str] = set()
+    for cdir in cache_dirs:
+        for tool_name in expected_tools:
+            if not (cdir / f"{tool_name}.json").is_file():
+                missing_set.add(tool_name)
+
+    missing_tools = sorted(missing_set)
+    missing_files = [f"{t}.json" for t in missing_tools]
+    stale = bool(missing_tools)
+    hint = (
+        f"Antigravity MCP schema cache appears stale (missing {', '.join(missing_files)}). "
+        "Reload/restart Antigravity MCP servers to refresh tool schemas, or use "
+        "`roshi-agent-board incarnate` / `run_cli.py incarnate` immediately."
+        if stale
+        else ""
+    )
+    return {
+        "status": "stale" if stale else "ok",
+        "stale": stale,
+        "cache_dirs": [str(d) for d in cache_dirs],
+        "missing_tools": missing_tools,
+        "missing_files": missing_files,
+        "hint": hint,
     }
 
 

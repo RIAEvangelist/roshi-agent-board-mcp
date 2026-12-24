@@ -23,6 +23,7 @@ from . import __version__
 from .antigravity_bridge import (
     build_handoff_prompt,
     create_antigravity_conversation,
+    detect_antigravity_schema_cache_status,
     get_antigravity_env,
     is_conversation_service_available,
 )
@@ -99,6 +100,8 @@ mcp = MCPServer(
         "manage_tasks() to delegate and track shared work, "
         "bifurcate_thread() to split off a parallel Antigravity thread or hand off work to another AI, "
         "manage_resources() to share blackboard notes and acquire/release advisory locks on files/branches/ports, "
+        "manage_thread_lifecycle(action='incarnate_worker', ...) (or CLI `roshi-agent-board incarnate` / `run_cli.py incarnate`) "
+        "to spawn temporary self-cleaning 🤖 Antigravity workers from any AI (Antigravity, Codex CLI, Claude Code, Hermes, or HTTP scripts), "
         "and get_standby_listener() to arm a zero-token real-time wake listener when this thread goes idle."
     ),
 )
@@ -145,6 +148,7 @@ def board_doctor() -> dict[str, Any]:
         "hosting": get_hosting_info(state_dir=get_state_dir(), config_store=ConfigStore()),
         "antigravity_bridge_available": is_conversation_service_available(),
         "antigravity_conversation_id": get_antigravity_env()["conversation_id"],
+        "antigravity_schema_cache": detect_antigravity_schema_cache_status(),
         "hooks": {
             "enabled": cfg.hook_enabled,
             "auto_register": cfg.hook_auto_register,

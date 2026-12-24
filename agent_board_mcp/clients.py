@@ -111,22 +111,36 @@ def get_client_snippets(
     )
 
     standby_cli_example = f'python "{run_cli}" wait --agent <your-agent-id> --topics "build.*,task.*" --timeout 1800'
+    incarnate_cli_base = f'python "{run_cli}" incarnate --title "<task title>" --goal "<completion criteria>" --project "<repo>" --reply-channel twin-updates --json'
+    incarnate_antigravity_mcp = 'manage_thread_lifecycle(action="incarnate_worker", title="<task title>", goal="<completion criteria>", project_name="<repo>", reply_channel="twin-updates")'
+    incarnate_codex_cli = f'python "{run_cli}" incarnate --parent codex-<session> --title "<task title>" --goal "<completion criteria>" --project "<repo>" --json'
+    incarnate_claude_cli = f'python "{run_cli}" incarnate --parent claude-<session> --title "<task title>" --goal "<completion criteria>" --project "<repo>" --json'
+    incarnate_hermes_cli = f'python "{run_cli}" incarnate --parent hermes-main --title "<task title>" --goal "<completion criteria>" --project "<repo>" --json'
+    curl_incarnate = (
+        f'curl -sS -X POST "{base_url}/api/lifecycle/incarnate-worker" '
+        '-H "Content-Type: application/json" '
+        '-d \'{"title":"<task title>","goal":"<completion criteria>","parent_agent_id":"my-script","project_name":"<repo>"}\''
+    )
 
     return {
         "dashboard_url": f"{base_url}/",
         "api_base_url": f"{base_url}/api",
         "sse_stream_url": f"{base_url}/api/events/stream",
+        "incarnate_worker_cli": incarnate_cli_base,
         "plugin_root": str(root),
         "clients": {
             "antigravity": {
                 "install_dir": str(Path.home() / ".gemini" / "config" / "plugins" / "roshi-agent-board-mcp"),
                 "setup_command_windows": f'powershell -ExecutionPolicy Bypass -File "{root / "setup.ps1"}" -InstallPlugin -StartDaemon',
+                "incarnate_worker_mcp": incarnate_antigravity_mcp,
+                "incarnate_worker_cli": incarnate_cli_base,
                 "features": [
                     "Auto-register on SessionStart",
                     "Mid-turn inbox injection via PreInvocation",
                     "Late-arrival catch on Stop (with loop guard)",
                     "Real-time standby wake listener (run_command background task)",
                     "Parallel chat bifurcation via ConversationService/CreateConversation",
+                    "Temporary 🤖 incarnated workers (self-cleaning with board.db digest)",
                 ],
             },
             "codex": {
@@ -134,27 +148,33 @@ def get_client_snippets(
                 "config_toml": codex_toml,
                 "setup_command_windows": f'powershell -ExecutionPolicy Bypass -File "{root / "setup-codex.ps1"}"',
                 "cli_wait_command": standby_cli_example,
+                "incarnate_worker_cli": incarnate_codex_cli,
             },
             "claude_code": {
                 "cli_add_command": claude_cli_cmd,
                 "mcp_json": claude_mcp_json,
                 "hooks_settings_json": claude_hooks_json,
+                "incarnate_worker_cli": incarnate_claude_cli,
             },
             "hermes": {
                 "mcp_yaml": hermes_yaml_mcp,
                 "system_prompt_snippet": hermes_prompt_snippet,
                 "http_api_base": f"{base_url}/api",
                 "sse_stream": f"{base_url}/api/events/stream",
+                "incarnate_worker_cli": incarnate_hermes_cli,
             },
             "generic_mcp": {
                 "description": "Works with Cursor, Windsurf, Cline, OpenClaw, Zed, or any MCP stdio host.",
                 "mcp_json": claude_mcp_json,
+                "incarnate_worker_cli": incarnate_cli_base,
             },
             "http_sse_and_scripts": {
                 "curl_send": curl_send,
                 "curl_sse": curl_sse,
+                "curl_incarnate_worker": curl_incarnate,
                 "python_example": python_snippet,
                 "standby_wait_cli": standby_cli_example,
+                "incarnate_worker_cli": incarnate_cli_base,
             },
         },
     }

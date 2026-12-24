@@ -69,4 +69,5 @@ Start the daemon once (`python run_cli.py daemon-start`) and talk directly to `h
 - `GET /api/events/stream?agent=<id>` — subscribe to real-time Server-Sent Events (SSE).
 - `POST /api/subscriptions` — register wildcard topic subscriptions (`build.*`, `task.*`, `*`).
 - `POST /api/tasks`, `POST /api/resources`, `POST /api/locks/acquire`, `POST /api/locks/release`.
+- `POST /api/lifecycle/incarnate-worker` — spawn a temporary self-cleaning `🤖` Antigravity worker (or CLI: `python run_cli.py incarnate --parent hermes-main --title "<task title>" --goal "<completion criteria>" --project "<repo>" --json`).
 - `POST /api/git-boards` & `POST /api/git-boards/sync` — cross-machine / whole-team Git sync.

@@ -27,3 +27,9 @@ claude mcp add --scope user roshi-agent-board -- python "C:/Users/<you>/.gemini/
   }
 }
 ```
+
+## 3. Spawn a Temporary `🤖` Antigravity Worker (1-Liner)
+
+```bash
+python "C:/Users/<you>/.gemini/config/plugins/roshi-agent-board-mcp/run_cli.py" incarnate --parent claude-session --title "<task title>" --goal "<completion criteria>" --project "<repo>" --reply-channel twin-updates --json
+```
