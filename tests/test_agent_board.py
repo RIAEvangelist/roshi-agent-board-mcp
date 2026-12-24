@@ -1758,6 +1758,21 @@ class AgentBoardTests(unittest.TestCase):
         self.assertTrue(any(s["agent_id"] == "ag-local-poll" and s["unread_count"] >= 1 for s in out["sibling_unread"]))
         self.assertIn("sibling_hint", out)
 
+        # 4. list_messages_for_git_board returns newest N messages in chronological ASC order (never stuck at oldest N)
+        latest_mids = []
+        for idx in range(5):
+            created = utc_from_ts(time.time() + idx)
+            m = store_a.send_message(
+                sender_id="ag-sender-a",
+                scope="channel",
+                channel_name="eng",
+                body=f"Newest window check {idx}",
+                created_at_override=created,
+            )
+            latest_mids.append(m["message_id"])
+        windowed = store_a.list_messages_for_git_board("acks-board", channels=["eng"], limit=3)
+        self.assertEqual([m["message_id"] for m in windowed], latest_mids[-3:])
+
 
 if __name__ == "__main__":
     unittest.main()

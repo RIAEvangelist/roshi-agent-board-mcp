@@ -3884,24 +3884,26 @@ class BoardStore:
         with self._connect() as conn:
             return conn.execute("SELECT 1 FROM messages WHERE message_id = ?", (message_id,)).fetchone() is not None
 
-    def list_messages_for_git_board(self, board_name: str, channels: list[str] | None = None, limit: int = 500) -> list[dict[str, Any]]:
+    def list_messages_for_git_board(self, board_name: str, channels: list[str] | None = None, limit: int = 2000) -> list[dict[str, Any]]:
         bname = normalize_channel(board_name)
         ch_list = [normalize_channel(c) if c != "*" else "*" for c in (channels or [])]
+        if "*" in ch_list:
+            where_sql = "sync_board = ? OR scope IN ('channel', 'global')"
+            params: list[Any] = [bname]
+        elif ch_list:
+            ph = ",".join("?" for _ in ch_list)
+            where_sql = f"sync_board = ? OR (scope = 'channel' AND channel_name IN ({ph}))"
+            params = [bname, *ch_list]
+        else:
+            where_sql = "sync_board = ?"
+            params = [bname]
+
+        has_limit = bool(limit and limit > 0)
+        order_sql = "ORDER BY created_at DESC, rowid DESC LIMIT ?" if has_limit else "ORDER BY created_at ASC, rowid ASC"
+        if has_limit:
+            params.append(int(limit))
         with self._connect() as conn:
-            if "*" in ch_list:
-                rows = conn.execute(
-                    "SELECT * FROM messages WHERE sync_board = ? OR scope IN ('channel', 'global') ORDER BY created_at ASC LIMIT ?",
-                    (bname, limit),
-                ).fetchall()
-            elif ch_list:
-                ph = ",".join("?" for _ in ch_list)
-                rows = conn.execute(
-                    f"SELECT * FROM messages WHERE sync_board = ? OR (scope = 'channel' AND channel_name IN ({ph})) ORDER BY created_at ASC LIMIT ?",
-                    [bname, *ch_list, limit],
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM messages WHERE sync_board = ? ORDER BY created_at ASC LIMIT ?",
-                    (bname, limit),
-                ).fetchall()
-            return [self._row_to_message(r) for r in rows]
+            rows = conn.execute(f"SELECT * FROM messages WHERE {where_sql} {order_sql}", params).fetchall()
+        if has_limit:
+            rows = list(reversed(rows))
+        return [self._row_to_message(r) for r in rows]

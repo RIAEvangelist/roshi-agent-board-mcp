@@ -108,8 +108,8 @@ def test_manifest_sw_widget_and_dashboard_injection() -> None:
     assert manifest["background_color"] == "#08101c"
     assert any(ic["src"] == "/assets/logo.png" for ic in manifest["icons"])
 
-    assert "roshi-local-app" in SERVICE_WORKER_JS
-    assert "/api/" in SERVICE_WORKER_JS
+    assert "Roshi Local Desktop App Service Worker" in SERVICE_WORKER_JS
+    assert "caches.delete" in SERVICE_WORKER_JS
 
     widget = render_app_install_widget(APP_NAME, CANONICAL_URL)
     assert f"Install {APP_NAME} as a Local Desktop App" in widget or "Install Roshi&#x27;s Agent Board as a Local Desktop App" in widget
@@ -290,7 +290,8 @@ def test_http_endpoints_loopback_security_and_isolated_desktop_delegation(
         assert code == 200
         assert "javascript" in hdrs.get("content-type", "")
         assert hdrs.get("service-worker-allowed") == "/"
-        assert "roshi-local-app" in sw_text
+        assert "Roshi Local Desktop App Service Worker" in sw_text
+        assert "caches.delete" in sw_text
 
         # Initial status -> should_prompt True
         code, _, st0, _ = _http_req(port, "GET", "/api/v1/app/status")
