@@ -1579,6 +1579,185 @@ class AgentBoardTests(unittest.TestCase):
         self.assertFalse(res2["committed"])
         self.assertEqual(res2["pushed"]["agents"], 0)
 
+    def test_git_sync_acks_federation_stale_channel_prune_and_sibling_hint(self) -> None:
+        from unittest.mock import patch
+
+        from agent_board_mcp import server as board_server
+        from agent_board_mcp.store import utc_from_ts
+
+        # 1. Cross-machine DM ack federation via git_sync (board/acks/<machine>--<agent>.json)
+        bare_dir = self.tmp_dir / "acks-remote.git"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_dir)], check=True, capture_output=True)
+        remote_url = str(bare_dir)
+
+        store_a = self.store
+        store_b = BoardStore(db_path=self.tmp_dir / "board_b.db")
+
+        store_a.register_agent(
+            "ag-sender-a",
+            alias="sender_a",
+            client_type="antigravity",
+            reachability="hook_active",
+        )
+        store_b.register_agent(
+            "ag-recv-b",
+            alias="recv_b",
+            client_type="codex",
+            reachability="hook_active",
+        )
+
+        # Register remote Git-synced poll_only peer in store_a before any sync to verify fanout filtering too
+        store_a.register_agent(
+            "ag-remote-poll",
+            alias="remote_poll",
+            client_type="antigravity",
+            machine_id="machine-beta",
+            reachability="poll_only",
+            metadata={"git_sync_remote": True},
+        )
+        store_a.register_agent(
+            "ag-local-poll",
+            alias="local_poll",
+            client_type="antigravity",
+            reachability="poll_only",
+        )
+        store_a.create_channel("eng", description="Engineering", created_by="ag-sender-a")
+        store_a.join_channel("eng", "ag-remote-poll")
+        store_a.join_channel("eng", "ag-local-poll")
+
+        clone_a = self.tmp_dir / "clone-a"
+        clone_b = self.tmp_dir / "clone-b"
+        add_git_board(
+            store_a,
+            board_name="acks-board",
+            remote_url=remote_url,
+            repo_path=str(clone_a),
+            channels=["eng"],
+            agent_export_mode="all",
+        )
+        sync_git_board(store_a, "acks-board", direction="push")
+
+        add_git_board(
+            store_b,
+            board_name="acks-board",
+            remote_url=remote_url,
+            repo_path=str(clone_b),
+            channels=["eng"],
+            agent_export_mode="all",
+        )
+        sync_git_board(store_b, "acks-board", direction="both")
+        sync_git_board(store_a, "acks-board", direction="pull")
+
+        # Broad channel broadcast on alpha skips remote_poll (machine-beta poll_only) while delivering local_poll
+        broad = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="channel",
+            channel_name="eng",
+            body="Broad team status check",
+        )
+        broad_targets = {d["agent_id"] for d in broad["deliveries"]}
+        self.assertIn("ag-local-poll", broad_targets)
+        self.assertNotIn("ag-remote-poll", broad_targets)
+
+        # Explicit @mention and DM MUST still deliver to remote poll_only agents
+        mention = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="channel",
+            channel_name="eng",
+            body="Hey @remote_poll please take a look",
+        )
+        self.assertIn("ag-remote-poll", {d["agent_id"] for d in mention["deliveries"]})
+
+        # Send DM from alpha -> recv_b, federate to beta, ack on beta, federate acks back to alpha
+        dm = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="dm",
+            recipient_id="ag-recv-b",
+            body="Direct ping needing federated ack",
+            sync_board="acks-board",
+        )
+        sync_git_board(store_a, "acks-board", direction="push")
+        sync_git_board(store_b, "acks-board", direction="pull")
+
+        inbox_b = store_b.get_inbox("ag-recv-b")
+        self.assertTrue(any(m["message_id"] == dm["message_id"] for m in inbox_b))
+        ack_res = store_b.ack_messages("ag-recv-b", [dm["message_id"]], action="acked")
+        self.assertEqual(ack_res, 1)
+
+        push_b = sync_git_board(store_b, "acks-board", direction="push")
+        self.assertGreaterEqual(push_b["pushed"]["acks"], 1)
+        pull_a = sync_git_board(store_a, "acks-board", direction="pull")
+        self.assertGreaterEqual(pull_a["pulled"]["acks"], 1)
+
+        with store_a._connect() as conn:
+            row = conn.execute(
+                "SELECT state FROM message_deliveries WHERE message_id = ? AND recipient_id = ?",
+                (dm["message_id"], "ag-recv-b"),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "acked")
+
+        # Second idle push on beta must NOT create a spurious commit
+        idle_b = sync_git_board(store_b, "acks-board", direction="push")
+        self.assertFalse(idle_b["committed"])
+
+        # 2. Stale channel sweep uses delivery created_at even when agent last_seen_at is fresh
+        old_chan = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="channel",
+            channel_name="eng",
+            body="Old broadcast that should expire by created_at",
+            require_ack=False,
+        )
+        req_ack_chan = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="channel",
+            channel_name="eng",
+            body="Old require_ack broadcast that must stay pending",
+            require_ack=True,
+        )
+        dm_keep = store_a.send_message(
+            sender_id="ag-sender-a",
+            scope="dm",
+            recipient_id="ag-local-poll",
+            body="DM that must survive stale channel sweep",
+        )
+        ago_5h = utc_from_ts(time.time() - 5 * 3600)
+        fresh_now = utc_from_ts(time.time())
+        with store_a._connect() as conn:
+            conn.execute(
+                "UPDATE message_deliveries SET created_at = ? WHERE message_id IN (?, ?, ?)",
+                (ago_5h, old_chan["message_id"], req_ack_chan["message_id"], dm_keep["message_id"]),
+            )
+            # Simulate heartbeat keeping agent last_seen_at brand new
+            conn.execute("UPDATE agents SET last_seen_at = ? WHERE agent_id = ?", (fresh_now, "ag-local-poll"))
+
+        expired_count = store_a.sweep_stale_channel_deliveries(idle_hours=2.0)
+        self.assertGreaterEqual(expired_count, 1)
+
+        with store_a._connect() as conn:
+            states = {
+                mid: conn.execute(
+                    "SELECT state FROM message_deliveries WHERE message_id = ? AND recipient_id = ?",
+                    (mid, "ag-local-poll"),
+                ).fetchone()["state"]
+                for mid in (old_chan["message_id"], req_ack_chan["message_id"], dm_keep["message_id"])
+            }
+        self.assertEqual(states[old_chan["message_id"]], "expired")
+        self.assertEqual(states[req_ack_chan["message_id"]], "pending")
+        self.assertEqual(states[dm_keep["message_id"]], "pending")
+
+        # 3. check_inbox(agent_id='') surfaces sibling_unread when local peer has unread mail
+        with (
+            patch.object(board_server, "store", store_a),
+            patch.object(board_server, "config_store", self.cfg_store),
+            patch.dict("os.environ", {"ROSHI_AGENT_ID": ""}, clear=False),
+        ):
+            out = board_server.check_inbox(agent_id="")
+        self.assertIn("sibling_unread", out)
+        self.assertTrue(any(s["agent_id"] == "ag-local-poll" and s["unread_count"] >= 1 for s in out["sibling_unread"]))
+        self.assertIn("sibling_hint", out)
+
 
 if __name__ == "__main__":
     unittest.main()

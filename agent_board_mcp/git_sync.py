@@ -16,6 +16,7 @@ import json
 import re
 import socket
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ from .spellwire_sync import (
     import_spellwire_repo,
     is_spellwire_repo,
 )
-from .store import BoardStore, normalize_channel, utc_now
+from .store import BoardStore, normalize_channel, utc_from_ts, utc_now
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
@@ -91,7 +92,7 @@ def _ensure_git_identity(repo_path: Path, *, author_name: str = "", author_email
 
 def _ensure_board_skeleton(repo_path: Path, board_name: str, visibility: str) -> None:
     board_dir = repo_path / "board"
-    for sub in ("agents", "channels", "messages", "tasks", "handoffs", "resources"):
+    for sub in ("agents", "acks", "channels", "messages", "tasks", "handoffs", "resources"):
         (board_dir / sub).mkdir(parents=True, exist_ok=True)
     meta_file = board_dir / "board.json"
     if not meta_file.exists():
@@ -197,7 +198,7 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
     if is_spellwire_repo(repo_path):
         return import_spellwire_repo(store, repo_path, board_name)
     board_dir = repo_path / "board"
-    counts = {"agents": 0, "channels": 0, "messages": 0, "tasks": 0, "handoffs": 0, "resources": 0}
+    counts = {"agents": 0, "acks": 0, "channels": 0, "messages": 0, "tasks": 0, "handoffs": 0, "resources": 0}
     if not board_dir.exists():
         return counts
 
@@ -233,7 +234,10 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
                 existing = store.get_agent(aid)
                 if existing and existing.get("machine_id") == local_host:
                     continue
-                if not existing or str(data.get("last_seen_at") or "") > str(existing.get("last_seen_at") or ""):
+                is_remote_marked = bool(existing and isinstance(existing.get("metadata"), dict) and existing["metadata"].get("git_sync_remote"))
+                if not existing or not is_remote_marked or str(data.get("last_seen_at") or "") > str(existing.get("last_seen_at") or ""):
+                    merged_meta = dict(data.get("metadata") or {}) if isinstance(data.get("metadata"), dict) else {}
+                    merged_meta["git_sync_remote"] = True
                     store.register_agent(
                         aid,
                         alias=str(data.get("alias") or ""),
@@ -248,7 +252,7 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
                         reachability="poll_only",
                         human_partner=str(data.get("human_partner") or ""),
                         machine_id=str(data.get("machine_id") or "remote"),
-                        metadata=data.get("metadata"),
+                        metadata=merged_meta,
                         auto_join_general=True,
                         announce=False,
                     )
@@ -258,6 +262,7 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
 
     # 3. Immutable Messages — idempotent by message_id, triggers deliveries + SSE + standby wakeup!
     msg_dir = board_dir / "messages"
+    stale_cutoff = utc_from_ts(time.time() - 7200.0)
     if msg_dir.exists():
         for f in sorted(msg_dir.rglob("*.json")):
             try:
@@ -265,10 +270,13 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
                 mid = str(data.get("message_id") or f.stem).strip()
                 if not mid or store.has_message(mid):
                     continue
+                msg_scope = str(data.get("scope") or "channel")
+                msg_created = str(data.get("created_at") or "")
+                msg_req_ack = bool(data.get("require_ack", False))
                 store.send_message(
                     sender_id=str(data.get("sender_id") or data.get("sender_alias") or "remote"),
                     body=str(data.get("body") or ""),
-                    scope=str(data.get("scope") or "channel"),
+                    scope=msg_scope,
                     recipient_id=str(data.get("recipient_id") or ""),
                     channel_name=str(data.get("channel_name") or ""),
                     topic=str(data.get("topic") or ""),
@@ -277,15 +285,30 @@ def _import_from_repo(store: BoardStore, repo_path: Path, board_name: str) -> di
                     reply_to=str(data.get("reply_to") or ""),
                     attachments=data.get("attachments"),
                     metadata={**(data.get("metadata") or {}), "imported_from_git_board": board_name},
-                    require_ack=bool(data.get("require_ack", False)),
+                    require_ack=msg_req_ack,
                     wake_policy=str(data.get("wake_policy") or "wake_standby"),
                     sync_board=board_name,
                     human_partner=str(data.get("human_partner") or ""),
                     origin_machine=str(data.get("origin_machine") or "remote"),
                     message_id_override=mid,
-                    created_at_override=str(data.get("created_at") or ""),
+                    created_at_override=msg_created,
                 )
+                if msg_scope != "dm" and not msg_req_ack and msg_created and msg_created < stale_cutoff:
+                    store.expire_historical_channel_deliveries(mid)
                 counts["messages"] += 1
+            except Exception:
+                continue
+
+    # 3b. Cross-Machine Acknowledgements — sync acked state across hosts without conflicts
+    ack_dir = board_dir / "acks"
+    if ack_dir.exists():
+        for f in sorted(ack_dir.glob("*.json")):
+            try:
+                data = json.loads(f.read_text(encoding="utf-8"))
+                aid = str(data.get("agent_id") or "").strip()
+                acked_map = data.get("acked")
+                if aid and isinstance(acked_map, dict) and acked_map:
+                    counts["acks"] += store.import_remote_acks(aid, acked_map)
             except Exception:
                 continue
 
@@ -398,7 +421,9 @@ def _export_to_repo(
     _ensure_board_skeleton(repo_path, board_name, board.get("visibility") or "private")
     board_dir = repo_path / "board"
 
-    exported = {"agents": 0, "channels": 0, "messages": 0, "tasks": 0, "resources": 0}
+    exported = {"agents": 0, "acks": 0, "channels": 0, "messages": 0, "tasks": 0, "resources": 0}
+    exported_agent_ids: set[str] = set()
+    board_message_ids: set[str] = set()
     blocked_secrets: list[dict[str, Any]] = []
 
     def _write_json(path: Path, payload: dict[str, Any], *, immutable: bool = False) -> bool:
@@ -476,6 +501,7 @@ def _export_to_repo(
                     pass
             if _write_json(em_path, em_entry, immutable=False):
                 exported["agents"] += 1
+            exported_agent_ids.add(em_entry["agent_id"])
 
     if agent_mode in ("all", "opted_in"):
         for a in store.list_agents(include_offline=False, limit=100):
@@ -483,6 +509,7 @@ def _export_to_repo(
                 continue
             if agent_mode == "opted_in" and not _agent_is_opted_in(a):
                 continue
+            exported_agent_ids.add(a["agent_id"])
             safe_agent = {
                 "agent_id": a["agent_id"],
                 "alias": a["alias"],
@@ -517,6 +544,7 @@ def _export_to_repo(
 
     # 3. Export IMMUTABLE one-file-per-message records (NEVER overwritten once written!)
     for m in store.list_messages_for_git_board(board_name, channels=channels, limit=500):
+        board_message_ids.add(str(m["message_id"]))
         day = (m.get("created_at") or utc_now())[:10]
         if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
             day = utc_now()[:10]
@@ -544,6 +572,17 @@ def _export_to_repo(
         }
         if _write_json(msg_file, record, immutable=True):
             exported["messages"] += 1
+
+    # 3b. Export local agent acknowledgement maps (zero-conflict per-machine-agent files)
+    if agent_mode != "none" and exported_agent_ids and board_message_ids:
+        for ack_rec in store.export_local_acks(
+            allowed_agent_ids=exported_agent_ids,
+            allowed_message_ids=board_message_ids,
+            machine_id=local_host,
+        ):
+            fname = f"{_safe_slug(local_host)}--{_safe_slug(ack_rec['agent_id'])}.json"
+            if _write_json(board_dir / "acks" / fname, ack_rec, immutable=False):
+                exported["acks"] += 1
 
     # 4. Export tasks belonging to bound channels (or all if '*'), unless disabled for this board
     if board.get("include_tasks", True):

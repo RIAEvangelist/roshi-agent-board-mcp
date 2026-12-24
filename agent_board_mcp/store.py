@@ -2095,8 +2095,8 @@ class BoardStore:
             if sc == "dm":
                 targets[eff_recipient] = ("dm", "hook_inject")
             elif sc == "channel":
-                # Smart channel fan-out: only push broadcast deliveries to live (active/standby/busy) members.
-                # Idle/archived threads pull channel history on resume instead of accumulating dead rows.
+                # Smart channel fan-out: push broadcast deliveries only to live local (or hook/webhook-reachable) members.
+                # Idle/archived threads and remote poll_only peers synced via Git pull channel history directly without dead local queues.
                 rows = conn.execute(
                     """
                     SELECT cm.agent_id
@@ -2104,6 +2104,7 @@ class BoardStore:
                     JOIN agents a ON a.agent_id = cm.agent_id
                     WHERE cm.channel_name = ?
                       AND a.status IN ('active', 'standby', 'busy')
+                      AND (COALESCE(json_extract(a.metadata_json, '$.git_sync_remote'), 0) != 1 OR a.reachability != 'poll_only')
                     """,
                     (ch_norm,),
                 ).fetchall()
@@ -2116,7 +2117,11 @@ class BoardStore:
                         targets[r["agent_id"]] = (f"channel:#{ch_norm}", chan_delivery_mode)
             elif sc == "global":
                 rows = conn.execute(
-                    "SELECT agent_id FROM agents WHERE status IN ('active', 'standby', 'busy')"
+                    """
+                    SELECT agent_id FROM agents
+                    WHERE status IN ('active', 'standby', 'busy')
+                      AND (COALESCE(json_extract(metadata_json, '$.git_sync_remote'), 0) != 1 OR reachability != 'poll_only')
+                    """,
                 ).fetchall()
                 for r in rows:
                     if r["agent_id"] != eff_sender_id:
@@ -2128,7 +2133,11 @@ class BoardStore:
                 m_norm = normalize_alias(m_alias)
                 if m_norm in ("all", "everyone"):
                     rows = conn.execute(
-                        "SELECT agent_id FROM agents WHERE status IN ('active', 'standby', 'busy')"
+                        """
+                        SELECT agent_id FROM agents
+                        WHERE status IN ('active', 'standby', 'busy')
+                          AND (COALESCE(json_extract(metadata_json, '$.git_sync_remote'), 0) != 1 OR reachability != 'poll_only')
+                        """,
                     ).fetchall()
                     for r in rows:
                         if r["agent_id"] != eff_sender_id and r["agent_id"] not in targets:
@@ -2381,6 +2390,114 @@ class BoardStore:
         state = "acked" if action in ("ack", "acked") else "read"
         with self._connect() as conn:
             return self._mark_deliveries_conn(conn, resolved, message_ids, state)
+
+    def export_local_acks(
+        self,
+        *,
+        allowed_agent_ids: set[str] | None = None,
+        allowed_message_ids: set[str] | None = None,
+        machine_id: str = "",
+        limit_per_agent: int = 400,
+    ) -> list[dict[str, Any]]:
+        """Export per-agent acked delivery timestamps for local agents (conflict-free Git ack sync)."""
+        host = machine_id or socket.gethostname()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.recipient_id, COALESCE(a.alias, d.recipient_id) AS alias,
+                       COALESCE(a.machine_id, '') AS machine_id,
+                       d.message_id, d.acked_at
+                FROM message_deliveries d
+                LEFT JOIN agents a ON a.agent_id = d.recipient_id
+                WHERE d.state = 'acked' AND d.acked_at != ''
+                  AND (a.machine_id IS NULL OR a.machine_id = '' OR a.machine_id = ?)
+                ORDER BY d.acked_at DESC, d.message_id ASC
+                """,
+                (host,),
+            ).fetchall()
+        grouped: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            aid = str(r["recipient_id"])
+            mid = str(r["message_id"])
+            if allowed_agent_ids is not None and aid not in allowed_agent_ids:
+                continue
+            if allowed_message_ids is not None and mid not in allowed_message_ids:
+                continue
+            entry = grouped.setdefault(
+                aid,
+                {"agent_id": aid, "alias": str(r["alias"] or aid), "machine_id": host, "acked": {}},
+            )
+            if len(entry["acked"]) < limit_per_agent and mid not in entry["acked"]:
+                entry["acked"][mid] = str(r["acked_at"])
+        return [grouped[k] for k in sorted(grouped)]
+
+    def import_remote_acks(self, agent_id: str, acked_map: dict[str, str]) -> int:
+        """Apply remote acked timestamps cleanly onto local message_deliveries."""
+        if not agent_id or not acked_map:
+            return 0
+        resolved = self.resolve_agent_id(agent_id) or agent_id
+        updated = 0
+        with self._connect() as conn:
+            for mid, ts in acked_map.items():
+                ack_ts = str(ts or "").strip() or utc_now()
+                cur = conn.execute(
+                    """
+                    UPDATE message_deliveries
+                    SET state = 'acked',
+                        delivered_at = CASE WHEN delivered_at = '' THEN ? ELSE delivered_at END,
+                        read_at = CASE WHEN read_at = '' THEN ? ELSE read_at END,
+                        acked_at = ?
+                    WHERE recipient_id = ? AND message_id = ? AND state != 'acked'
+                    """,
+                    (ack_ts, ack_ts, ack_ts, resolved, str(mid)),
+                )
+                updated += int(cur.rowcount)
+        return updated
+
+    def expire_historical_channel_deliveries(self, message_id: str) -> int:
+        """Expire non-DM, non-direct-mention deliveries created when importing historical broadcasts."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_deliveries
+                SET state = 'expired'
+                WHERE message_id = ?
+                  AND state = 'pending'
+                  AND (match_reason LIKE 'channel:%' OR match_reason = 'global' OR match_reason = 'mention:@all')
+                """,
+                (message_id,),
+            )
+            return int(cur.rowcount)
+
+    def list_local_unread_siblings(self, *, exclude_agent_id: str = "", limit: int = 8) -> list[dict[str, Any]]:
+        """Report local active/hook-active sibling threads that have unread deliveries."""
+        local_host = socket.gethostname()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT a.agent_id, a.alias, a.status, COUNT(d.message_id) AS unread_count
+                FROM message_deliveries d
+                JOIN agents a ON a.agent_id = d.recipient_id
+                WHERE d.state IN ('pending', 'delivered')
+                  AND d.recipient_id != ?
+                  AND COALESCE(a.is_subagent, 0) = 0
+                  AND (a.machine_id = '' OR a.machine_id = ?)
+                  AND a.status IN ('active', 'standby', 'busy')
+                GROUP BY a.agent_id
+                ORDER BY unread_count DESC
+                LIMIT ?
+                """,
+                (exclude_agent_id, local_host, max(1, limit)),
+            ).fetchall()
+            return [
+                {
+                    "agent_id": r["agent_id"],
+                    "alias": r["alias"],
+                    "status": r["status"],
+                    "unread_count": int(r["unread_count"]),
+                }
+                for r in rows
+            ]
 
     def list_messages_page(
         self,
@@ -3602,13 +3719,18 @@ class BoardStore:
 
     def _stale_channel_delivery_where(self, idle_hours: float = 2.0) -> tuple[str, list[Any]]:
         cutoff = utc_from_ts(time.time() - max(0.0, float(idle_hours)) * 3600.0)
-        # Only target broad channel/global broadcasts (NEVER DMs, explicit @alias mentions, or explicit subscriptions)
+        # Only target broad channel/global broadcasts (NEVER DMs, explicit @alias mentions, require_ack, or explicit subscriptions)
         where = """
             state IN ('pending', 'delivered')
             AND (
                 match_reason LIKE 'channel:%'
                 OR match_reason = 'global'
                 OR match_reason = 'mention:@all'
+            )
+            AND EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.message_id = message_deliveries.message_id
+                  AND COALESCE(m.require_ack, 0) = 0
             )
             AND (
                 NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = message_deliveries.recipient_id)
@@ -3618,11 +3740,13 @@ class BoardStore:
                       AND (
                           a.status IN ('idle', 'offline', 'completed', 'archived')
                           OR (a.status NOT IN ('standby') AND a.last_seen_at < ?)
+                          OR (a.reachability = 'poll_only' AND message_deliveries.created_at < ?)
+                          OR (a.status NOT IN ('standby') AND message_deliveries.created_at < ?)
                       )
                 )
             )
         """
-        return (where, [cutoff])
+        return (where, [cutoff, cutoff, cutoff])
 
     def count_stale_channel_deliveries(self, *, idle_hours: float = 2.0) -> int:
         where, params = self._stale_channel_delivery_where(idle_hours=idle_hours)

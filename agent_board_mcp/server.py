@@ -1020,6 +1020,13 @@ def check_inbox(
     )
     items = [compact_message(m) for m in msgs] if compact else msgs
     out: dict[str, Any] = {"agent_id": aid, "count": len(items), "compact": compact, "messages": items}
+    if not (agent_id and agent_id.strip()):
+        siblings = store.list_local_unread_siblings(exclude_agent_id=aid)
+        if siblings:
+            out["sibling_unread"] = siblings
+            out["sibling_hint"] = (
+                "Other active local threads have unread deliveries; pass agent_id=<id> to check_inbox/ack_messages."
+            )
     if include_channel_feed and channel_name:
         feed = store.list_recent_messages(scope="channel", channel_name=channel_name, limit=limit)
         out["channel_feed"] = [compact_message(m) for m in feed] if compact else feed
