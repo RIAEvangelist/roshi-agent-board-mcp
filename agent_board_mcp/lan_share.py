@@ -1076,10 +1076,7 @@ _HOST_ONLY_EXACT_PATHS: frozenset[str] = frozenset(
     {
         "/api/v1/hosting",
         "/api/v1/hosting/share",
-        "/api/v1/allowlist",
-        "/api/v1/tls/trust",
-        "/api/v1/tls/regenerate",
-        "/api/v1/certs/reconcile",
+        "/api/v1/settings",
     }
 )
 
@@ -1087,18 +1084,40 @@ _HOST_ONLY_PREFIXES: tuple[str, ...] = (
     "/api/v1/app/",
     "/api/v1/twin-bridge/",
     "/api/v1/keisaku/",
-    "/api/v1/certs/custom-domains",
+    "/api/v1/certs/",
+    "/api/v1/tls/",
+    "/api/v1/allowlist/",
+    "/api/v1/daemon/",
+    "/api/v1/browser/",
+    "/api/v1/hf/",
+    "/auth/hf/",
 )
 
 _EXT_ORIGIN_RE = re.compile(r"^(chrome|moz)-extension://[a-zA-Z0-9._-]{4,128}$")
 _SAFE_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
 
 
+def _normalize_url_path(path: str) -> str:
+    raw = str(path or "/").split("?", 1)[0].strip() or "/"
+    clean = re.sub(r"/+", "/", raw)
+    if len(clean) > 1:
+        clean = clean.rstrip("/")
+    return clean or "/"
+
+
+def _is_rfc1918_ipv4(host: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(str(host or "").strip())
+    except ValueError:
+        return False
+    return ip_obj.version == 4 and ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local
+
+
 def _is_host_only_path(path: str) -> bool:
-    clean = str(path or "").split("?", 1)[0].strip()
+    clean = _normalize_url_path(path)
     if clean in _HOST_ONLY_EXACT_PATHS:
         return True
-    return any(clean.startswith(pref) for pref in _HOST_ONLY_PREFIXES)
+    return any(clean == pref.rstrip("/") or clean.startswith(pref) for pref in _HOST_ONLY_PREFIXES)
 
 
 def parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -1266,6 +1285,13 @@ def is_allowed_host_header(
             return True
     except ValueError:
         pass
+    clean_registered = {
+        str(item or "").strip().lower().rstrip(".")
+        for item in (registered_hosts or ())
+        if str(item or "").strip()
+    }
+    if host in clean_registered:
+        return True
     if host.endswith((".local", ".localhost")):
         return _matches_local_service_hostname(
             host,
@@ -1275,7 +1301,7 @@ def is_allowed_host_header(
         )
     if intranet_enabled:
         clean_ips = {str(ip or "").strip().lower() for ip in (lan_ips or ()) if ip}
-        if host in clean_ips or is_rfc1918_ipv4(host):
+        if host in clean_ips or _is_rfc1918_ipv4(host):
             return True
     return False
 
@@ -1298,8 +1324,12 @@ def is_allowed_request_origin(
         return False
     if any(ch in raw for ch in (" ", "\t", "\r", "\n", "@", "\\")):
         return False
+    norm_path = _normalize_url_path(path)
     if _EXT_ORIGIN_RE.match(raw):
-        return bool(allow_extension_origins_on_twin_bridge and str(path or "").startswith("/api/v1/twin-bridge/"))
+        return bool(
+            allow_extension_origins_on_twin_bridge
+            and (norm_path == "/api/v1/twin-bridge" or norm_path.startswith("/api/v1/twin-bridge/"))
+        )
     if is_trusted_twin_web_origin(raw):
         if not allow_trusted_web_origins or _is_host_only_path(path):
             return False
@@ -1568,7 +1598,15 @@ def wrap_handler_with_lan_share(
                 allow_extension_origins_on_twin_bridge=allow_extension_origins_on_twin_bridge,
             )
             if not sec["allowed"]:
-                self._rsh_send_json({"error": sec["error"]}, status=int(sec["status"]))
+                status = int(sec["status"])
+                if str(method or "").strip().upper() == "HEAD":
+                    self._rsh_cors_injected = True
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                else:
+                    self._rsh_send_json({"error": sec["error"]}, status=status)
                 return False
             if sec["handled"]:
                 if int(sec["status"]) == 204:
