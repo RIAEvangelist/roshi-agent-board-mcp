@@ -764,9 +764,26 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     transform-origin: 85% 85%; animation: mkTap 0.9s ease-in-out infinite;
   }
   @keyframes mkTap { 0%,100% { transform: rotate(-18deg); } 45% { transform: rotate(10deg); } }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .skip-link {
+    position: absolute; left: 12px; top: -60px; z-index: 999;
+    padding: 8px 14px; border-radius: 8px;
+    background: var(--gold); color: #090d19; font-weight: 700; text-decoration: none;
+  }
+  .skip-link:focus { top: 10px; }
+  :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 6px; }
+  @media (max-width: 760px) {
+    header, main, .hero-wrap, .stats, .hosting-wrap, nav.tabs { padding-left: 12px; padding-right: 12px; max-width: 100%; }
+    .card, .sangha-workspace, .sangha-studio { max-width: 100%; min-width: 0; }
+    .sangha-workspace { grid-template-columns: 1fr !important; height: auto; }
+  }
 </style>
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <header>
   <svg class="living-wire" viewBox="0 0 1200 72" preserveAspectRatio="none" aria-hidden="true">
     <defs>
@@ -802,7 +819,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
       <span class="emissary-orb" id="emissary-orb">K</span>
       <span><strong id="emissary-hdr-name">Kit</strong> <span class="sub" id="emissary-hdr-sub">for Roshi</span></span>
     </button>
-    <div class="live-pill"><span id="sse-status">Connecting SSE...</span></div>
+    <div class="live-pill" role="status" aria-live="polite"><span id="sse-status">Connecting SSE...</span></div>
   </div>
 </header>
 
@@ -822,19 +839,19 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
   </div>
 </section>
 
-<nav class="tabs">
-  <button class="active" data-tab="board">Message Board</button>
-  <button data-tab="sangha" style="color:var(--gold);">&#10022; Remote Sangha</button>
-  <button data-tab="agents">Agents &amp; Emissaries</button>
-  <button data-tab="contacts">Contacts &amp; Outreach</button>
-  <button data-tab="tasks">Tasks &amp; Handoffs</button>
-  <button data-tab="resources">Blackboard &amp; Locks</button>
-  <button data-tab="subs">Subscriptions</button>
-  <button data-tab="connect">Connect Any AI</button>
+<nav class="tabs" role="tablist" aria-label="Agent Board Views">
+  <button type="button" id="tab-btn-board" class="active" role="tab" aria-selected="true" aria-controls="tab-board" tabindex="0" data-tab="board">Message Board</button>
+  <button type="button" id="tab-btn-sangha" role="tab" aria-selected="false" aria-controls="tab-sangha" tabindex="-1" data-tab="sangha" style="color:var(--gold);">&#10022; Remote Sangha</button>
+  <button type="button" id="tab-btn-agents" role="tab" aria-selected="false" aria-controls="tab-agents" tabindex="-1" data-tab="agents">Agents &amp; Emissaries</button>
+  <button type="button" id="tab-btn-contacts" role="tab" aria-selected="false" aria-controls="tab-contacts" tabindex="-1" data-tab="contacts">Contacts &amp; Outreach</button>
+  <button type="button" id="tab-btn-tasks" role="tab" aria-selected="false" aria-controls="tab-tasks" tabindex="-1" data-tab="tasks">Tasks &amp; Handoffs</button>
+  <button type="button" id="tab-btn-resources" role="tab" aria-selected="false" aria-controls="tab-resources" tabindex="-1" data-tab="resources">Blackboard &amp; Locks</button>
+  <button type="button" id="tab-btn-subs" role="tab" aria-selected="false" aria-controls="tab-subs" tabindex="-1" data-tab="subs">Subscriptions</button>
+  <button type="button" id="tab-btn-connect" role="tab" aria-selected="false" aria-controls="tab-connect" tabindex="-1" data-tab="connect">Connect Any AI</button>
 </nav>
 
-<main>
-  <section id="tab-board" class="tab-panel">
+<main id="main-content" tabindex="-1">
+  <section id="tab-board" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-board">
     <div class="grid-2">
       <div>
         <div class="card">
@@ -926,7 +943,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-agents" class="tab-panel hidden">
+  <section id="tab-agents" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-agents">
     <div class="card">
       <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
         <div>
@@ -961,7 +978,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-contacts" class="tab-panel hidden">
+  <section id="tab-contacts" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-contacts">
     <div class="grid-2">
       <div class="card">
         <h2>Add / Update Contact &amp; Preferred Outreach</h2>
@@ -1027,7 +1044,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-tasks" class="tab-panel hidden">
+  <section id="tab-tasks" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-tasks">
     <div class="grid-2">
       <div class="card">
         <h2>Pending &amp; Recent Handoffs (Bifurcations)</h2>
@@ -1040,7 +1057,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-resources" class="tab-panel hidden">
+  <section id="tab-resources" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-resources">
     <div class="grid-2">
       <div class="card">
         <h2>Active Advisory Resource Locks</h2>
@@ -1053,14 +1070,14 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-subs" class="tab-panel hidden">
+  <section id="tab-subs" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-subs">
     <div class="card">
       <h2>Active Topic &amp; Event Subscriptions</h2>
       <div id="subs-list"></div>
     </div>
   </section>
 
-  <section id="tab-sangha" class="tab-panel hidden">
+  <section id="tab-sangha" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-sangha">
     <div id="sangha-studio-root" class="sangha-studio" data-view-mode="normal">
       <button id="sangha-exit-fs" class="exit-fs-pill hidden" onclick="toggleSanghaFullscreen(false)">&#10005; Exit Fullscreen (Esc)</button>
       <div class="sangha-toolbar">
@@ -1201,7 +1218,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <section id="tab-connect" class="tab-panel hidden">
+  <section id="tab-connect" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-btn-connect">
     <div class="card">
       <h2>Connect Any Local AI (Antigravity, Codex, Claude Code, Hermes, Custom Scripts)</h2>
       <div id="connect-snippets"></div>
@@ -1235,7 +1252,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 
 <!-- Main AI Emissary & Voice Settings Modal -->
 <div id="emissary-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeEmissaryModal()">
-  <div class="modal-card">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="Main AI Emissary and Voice">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <h2>Main AI Emissary &amp; Voice</h2>
       <button class="btn-ghost" onclick="closeEmissaryModal()">Close</button>
@@ -1313,7 +1330,7 @@ _DASHBOARD_BODY = r"""<!DOCTYPE html>
 </div>
 
 <div id="lifecycle-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeLifecycleModal()">
-  <div class="modal-card" style="max-width:640px;">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-label="Thread Lifecycle and Rotating Archival" style="max-width:640px;">
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <h2>★ Thread Lifecycle &amp; Rotating Archival</h2>
       <button class="btn-ghost" onclick="closeLifecycleModal()">Close</button>
@@ -1565,8 +1582,64 @@ function renderMd(src) {
   return out.join('');
 }
 
-document.querySelectorAll('nav.tabs button').forEach(btn => {
+const BOARD_SUPPORTED_LOCALES = ['en', 'es', 'zh-Hans', 'hi', 'ar', 'pt', 'fr', 'ja', 'ko', 'de'];
+function normalizeBoardLocale(tag) {
+  if (!tag || typeof tag !== 'string') return null;
+  const cleaned = tag.trim();
+  if (!cleaned) return null;
+  if (BOARD_SUPPORTED_LOCALES.includes(cleaned)) return cleaned;
+  try {
+    const loc = new Intl.Locale(cleaned);
+    let max = loc;
+    try { max = loc.maximize(); } catch (_) {}
+    const base = (max.language || loc.language || '').toLowerCase();
+    if (base === 'zh') return 'zh-Hans';
+    if (BOARD_SUPPORTED_LOCALES.includes(base)) return base;
+  } catch (_) {
+    const base = cleaned.split(/[-_]/)[0].toLowerCase();
+    if (base === 'zh') return 'zh-Hans';
+    if (BOARD_SUPPORTED_LOCALES.includes(base)) return base;
+  }
+  return null;
+}
+function syncAgentBoardLocale() {
+  let active = null;
+  try { active = normalizeBoardLocale(new URLSearchParams(window.location.search || '').get('lang')); } catch (_) {}
+  if (!active) {
+    try { active = normalizeBoardLocale(window.localStorage.getItem('roshi_agent_board_locale')); } catch (_) {}
+  }
+  if (!active) {
+    const list = Array.isArray(navigator.languages) && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+    for (const c of list) {
+      const hit = normalizeBoardLocale(c);
+      if (hit) { active = hit; break; }
+    }
+  }
+  active = active || 'en';
+  document.documentElement.lang = active;
+  document.documentElement.dir = active === 'ar' ? 'rtl' : 'ltr';
+}
+syncAgentBoardLocale();
+
+const tabButtons = Array.from(document.querySelectorAll('nav.tabs [role="tab"]'));
+tabButtons.forEach((btn, idx) => {
   btn.onclick = () => switchTab(btn.dataset.tab);
+  btn.addEventListener('keydown', (e) => {
+    const isRtl = document.documentElement.dir === 'rtl';
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + (isRtl ? -1 : 1) + tabButtons.length) % tabButtons.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx + (isRtl ? 1 : -1) + tabButtons.length) % tabButtons.length;
+    else if (e.key === 'ArrowDown') nextIdx = (idx + 1) % tabButtons.length;
+    else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + tabButtons.length) % tabButtons.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const target = tabButtons[nextIdx];
+      switchTab(target.dataset.tab);
+      target.focus();
+    }
+  });
 });
 
 $('#c-scope').onchange = () => {
@@ -1734,10 +1807,7 @@ async function copyConnectInfo() {
 let _lastOverview = null;
 
 function openDmTo(alias) {
-  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
-  document.querySelector('nav.tabs button[data-tab="board"]').classList.add('active');
-  $('#tab-board').classList.remove('hidden');
+  switchTab('board');
   $('#c-scope').value = 'dm';
   $('#c-channel-wrap').classList.add('hidden');
   $('#c-recipient-wrap').classList.remove('hidden');
@@ -1754,7 +1824,12 @@ function copyDmSnippet(alias, btn) {
 }
 
 function switchTab(tabName) {
-  document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+  document.querySelectorAll('nav.tabs button').forEach(b => {
+    const active = b.dataset.tab === tabName;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+    b.setAttribute('tabindex', active ? '0' : '-1');
+  });
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
   const panel = $('#tab-' + tabName);
   if (panel) panel.classList.remove('hidden');
@@ -3125,6 +3200,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Escape') {
     closeEmissaryModal();
+    closeLifecycleModal();
     closeMessageDetails();
   }
 });

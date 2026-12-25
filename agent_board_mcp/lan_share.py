@@ -716,26 +716,63 @@ def render_lan_signin_gate_html(service_name: str, *, canonical_hostname: str = 
     font-weight: 700; font-size: 14px;
   }}
   .err {{ margin-top: 12px; font-size: 13px; color: #f87171; min-height: 18px; }}
+  .sr-only {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }}
+  .skip-link {{ position: absolute; left: 12px; top: -60px; z-index: 999; padding: 8px 14px; border-radius: 8px; background: #d4a853; color: #08101c; font-weight: 700; text-decoration: none; }}
+  .skip-link:focus {{ top: 10px; }}
+  :focus-visible {{ outline: 2px solid #38bdf8; outline-offset: 2px; border-radius: 6px; }}
   .note {{ margin-top: 14px; font-size: 12px; color: #7e90a8; }}
 </style>
 </head>
 <body>
-  <div class="card">
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <main id="main-content" tabindex="-1" class="card">
     <div class="pill">INTRANET (LAN) ACCESS</div>
     <h1>{safe_name}</h1>
-    <p id="status-msg">Enter the local Intranet access token shown on the host computer (or scan the QR code from the host dashboard).</p>
+    <p id="status-msg" role="status" aria-live="polite">Enter the local Intranet access token shown on the host computer (or scan the QR code from the host dashboard).</p>
     <form id="pair-form">
+      <label class="sr-only" for="tok-input">Intranet access token</label>
       <input id="tok-input" type="password" autocomplete="off" placeholder="rsh_..." required />
       <button type="submit" id="submit-btn">Sign In on This Device</button>
     </form>
-    <div class="err" id="err-box"></div>
+    <div class="err" id="err-box" role="alert" aria-live="assertive"></div>
     <div class="note">Sets a secure HttpOnly session cookie on this device — no token stays in the URL bar.{f" ({safe_host})" if safe_host else ""}</div>
     <div class="note" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);">
       Want trusted HTTPS padlock &amp; Installable App (PWA)? <a id="trust-link" href="/trust" style="color:#d4a853;font-weight:600;">Install Local CA Certificate</a>
     </div>
-  </div>
+  </main>
   <script>
     (function() {{
+      var SUP = ["en", "es", "zh-Hans", "hi", "ar", "pt", "fr", "ja", "ko", "de"];
+      function norm(t) {{
+        if (!t || typeof t !== "string") return null;
+        var c = t.trim();
+        if (!c) return null;
+        if (SUP.indexOf(c) !== -1) return c;
+        try {{
+          var loc = new Intl.Locale(c);
+          try {{ loc = loc.maximize(); }} catch (_) {{}}
+          var b = String(loc.language || "").toLowerCase();
+          if (b === "zh") return "zh-Hans";
+          if (SUP.indexOf(b) !== -1) return b;
+        }} catch (_) {{
+          var s = c.split(/[-_]/)[0].toLowerCase();
+          if (s === "zh") return "zh-Hans";
+          if (SUP.indexOf(s) !== -1) return s;
+        }}
+        return null;
+      }}
+      var lang = null;
+      try {{ lang = norm(new URLSearchParams(window.location.search || "").get("lang")); }} catch (_) {{}}
+      if (!lang) {{
+        var ls = Array.isArray(navigator.languages) && navigator.languages.length ? navigator.languages : [navigator.language || "en"];
+        for (var i = 0; i < ls.length; i++) {{
+          lang = norm(ls[i]);
+          if (lang) break;
+        }}
+      }}
+      lang = lang || "en";
+      document.documentElement.lang = lang;
+      document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
       async function exchange(token) {{
         var err = document.getElementById("err-box");
         var msg = document.getElementById("status-msg");

@@ -8,9 +8,10 @@
   <link rel="icon" type="image/png" href="assets/logo.png" />
   <link rel="stylesheet" href="styles.css" />
   <script src="nav.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">Skip to content</a>
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
       <a class="site-logo" href="index.html">
@@ -20,21 +21,21 @@
       <nav class="site-nav" aria-label="Primary">
         <button class="menu-button" type="button" popovertarget="site-menu" popovertargetaction="toggle" aria-controls="site-menu">
           <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect y="2" width="16" height="2" rx="1"/><rect y="7" width="16" height="2" rx="1"/><rect y="12" width="16" height="2" rx="1"/></svg>
-          <span>Menu</span>
+          <span data-i18n="nav.menu">Menu</span>
         </button>
         <ul id="site-menu" class="site-menu" popover="auto">
-          <li><a href="index.html">Overview</a></li>
-          <li><a href="capabilities.html">Capabilities</a></li>
-          <li><a href="tools.html">MCP Tools</a></li>
-          <li><a href="cli.html" aria-current="page">CLI & Hosts</a></li>
-          <li><a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp">GitHub</a></li>
+          <li><a href="index.html" data-i18n="nav.overview">Overview</a></li>
+          <li><a href="capabilities.html" data-i18n="nav.capabilities">Capabilities</a></li>
+          <li><a href="tools.html" data-i18n="nav.tools">MCP Tools</a></li>
+          <li><a href="cli.html" aria-current="page" data-i18n="nav.cli">CLI &amp; Hosts</a></li>
+          <li><a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp" data-i18n="nav.github">GitHub</a></li>
         </ul>
       </nav>
     </div>
   </header>
-  <main id="main">
+  <main id="main" tabindex="-1">
     <section class="hero-copy">
-      <h1>CLI &amp; Multi-Host Integration</h1>
+      <h1 data-i18n="cli.title">CLI &amp; Multi-Host Integration</h1>
       <p class="lead">Works as a first-class MCP server across Hermes, OpenClaw, goose, Cline, Continue, Antigravity, Codex, Claude Code, Cursor, and VS Code / GitHub Copilot.</p>
     </section>
     <section class="card">
