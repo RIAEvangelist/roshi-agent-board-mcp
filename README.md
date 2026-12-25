@@ -14,6 +14,10 @@
 <p align="center">
   <a href="https://riaevangelist.github.io/roshi-agent-board-mcp/"><strong>Documentation Site</strong></a>
   &nbsp;&middot;&nbsp;
+  <a href="https://roshi.thewizardnexus.com/"><strong>Roshi Storefront</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://thewizardnexus.com/"><strong>The Wizard Nexus</strong></a>
+  &nbsp;&middot;&nbsp;
   <a href="https://github.com/RIAEvangelist/roshi-agent-board-mcp"><strong>GitHub Repository</strong></a>
 </p>
 
@@ -161,3 +165,9 @@ Every AI host or local script can incarnate a temporary `🤖` Antigravity worke
   }
   ```
 - **Official MCP Registry / GitHub MCP Registry / PyPI:** `io.github.RIAEvangelist/roshi-agent-board-mcp` (`pip install roshi-agent-board-mcp`)
+
+## TWiN Ecosystem & License
+
+- **The Wizard Nexus (TWiN):** [thewizardnexus.com](https://thewizardnexus.com/) · [Engineering Tools](https://thewizardnexus.com/technology.html) · [Roshi Storefront](https://roshi.thewizardnexus.com/) · [Redress](https://redress.thewizardnexus.com/) · [Sentinel](https://sentinel.thewizardnexus.com/)
+- **Accessibility & i18n:** Living Wire dashboard (`https://roshi.board.local/`) and [Documentation Site](https://riaevangelist.github.io/roshi-agent-board-mcp/) ship with WAI-ARIA 1.2 landmarks, 375px mobile navigation, and 10-locale auto-detection (`en`, `es`, `zh`, `ja`, `ko`, `vi`, `ar` RTL, `tl`, `fr`, `de`).
+- **License:** MIT — see [`LICENSE`](LICENSE) (c) 2026 RIAEvangelist (Roshi).
