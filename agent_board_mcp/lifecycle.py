@@ -17,6 +17,7 @@ import difflib
 import json
 import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -56,8 +57,12 @@ _LIFECYCLE_LOCK = threading.RLock()
 _RECOVERY_LOCK = threading.Lock()
 
 _SYNTHETIC_AGENT_IDS = {"agent-default", "human", "external", "system", "unknown", "default"}
-_EPHEMERAL_ORIGINS = {"auto_dm", "crash_recovery", "ephemeral_worker"}
+_EPHEMERAL_ORIGINS = {"auto_dm", "crash_recovery", "ephemeral_worker", "blocked_ack_escalation"}
 _EPHEMERAL_STATES = {"reincarnated", "ephemeral_worker", "expired_clone", "expired_worker"}
+BLOCKED_ASK_QUESTION_NOTE = (
+    "Predecessor thread is blocked on an ask_question UI modal; "
+    "execute directly without waiting on it and close/supersede the handoff."
+)
 
 _ACK_SUBJECT_RE = re.compile(
     r"^(?:(?:re|fwd)\s*:\s*)*(?:ack\b|acknowledged\b|standing\s+down\b|duplicate\s+recovery\b|recovery\s+check-?in\b|thanks\b|thank\s+you\b|confirmed\b|confirming\b)",
@@ -806,11 +811,11 @@ def reincarnate_thread(
     """
     cfg = config_store.load()
     raw_origin = (origin or "").strip().lower()
-    if raw_origin in ("auto_dm", "crash_recovery"):
+    if raw_origin in ("auto_dm", "crash_recovery", "blocked_ack_escalation"):
         eff_origin = raw_origin
     else:
         eff_origin = "manual"
-    is_ephemeral = eff_origin in ("auto_dm", "crash_recovery")
+    is_ephemeral = eff_origin in ("auto_dm", "crash_recovery", "blocked_ack_escalation")
 
     if _is_synthetic_agent_id(agent_id):
         return {
@@ -967,6 +972,12 @@ def reincarnate_thread(
                     f"The original thread remains untouched in place; once idle for {ephemeral_idle_min:g} minutes this "
                     f"clone will snapshot its digest and self-clean automatically unless the human stars (`★`) or interacts with it."
                 )
+            elif eff_origin == "blocked_ack_escalation":
+                intro = (
+                    f"You are an **ephemeral `{phoenix_char}` ACK-SLA continuation clone** spawned for "
+                    f"`@{agent['alias']}` ([Original Thread](conversation://{aid})).\n"
+                    f"**CRITICAL:** {BLOCKED_ASK_QUESTION_NOTE}"
+                )
             else:
                 intro = (
                     f"You are a **manually reincarnated `{phoenix_char}` successor** to "
@@ -1001,6 +1012,17 @@ def reincarnate_thread(
                         f"- **Body:** {dm_message.get('body', '')}",
                     ]
                 )
+                dm_meta = dm_message.get("metadata") or {}
+                if isinstance(dm_meta, dict):
+                    ptr_items = [
+                        (k, dm_meta[k])
+                        for k in ("question_id", "repo", "branch", "workspace_path", "goal", "resolution_note", "prompt")
+                        if dm_meta.get(k)
+                    ]
+                    if ptr_items:
+                        prompt_lines.append("- **Handoff Pointers:**")
+                        for pk, pv in ptr_items:
+                            prompt_lines.append(f"  - `{pk}`: {pv}")
             elif reason:
                 prompt_lines.extend(["", f"**Wake Reason:** {reason}"])
 
@@ -1024,6 +1046,13 @@ def reincarnate_thread(
                     "3. If unfinished work remains, resume and finish it cleanly (passing `wake_policy='queue'` on pure status replies), and update any linked Board tasks.",
                     f"4. Once idle for {ephemeral_idle_min:g} minutes (untouched by the human), this recovery clone will snapshot a digest and self-delete cleanly.",
                 ]
+            elif eff_origin == "blocked_ack_escalation":
+                instr_lines = [
+                    f"1. {BLOCKED_ASK_QUESTION_NOTE}",
+                    "2. Review the verbatim message body, repo/branch/workspace pointers, and any open handoffs/tasks above and complete the requested action directly.",
+                    "3. Acknowledge/supersede the stalled handoff (`ack_messages(..., action='ack')`) and reply to the requesting peer with `wake_policy='queue'` on pure status replies.",
+                    f"4. Once idle for {ephemeral_idle_min:g} minutes (untouched by the human), this continuation clone will snapshot a digest and self-delete cleanly.",
+                ]
             else:
                 instr_lines = [
                     "1. Review the incoming DM/request (and read the predecessor transcript path above only if you need prior details).",
@@ -1038,6 +1067,8 @@ def reincarnate_thread(
                 tags = ["agent-board", "reincarnated", "ephemeral-clone"]
             elif eff_origin == "crash_recovery":
                 tags = ["agent-board", "reincarnated", "crash-recovery", "ephemeral-clone"]
+            elif eff_origin == "blocked_ack_escalation":
+                tags = ["agent-board", "reincarnated", "blocked-ack-escalation", "ephemeral-clone"]
             else:
                 tags = ["agent-board", "reincarnated"]
             resp = create_antigravity_conversation(
@@ -1153,7 +1184,7 @@ def cleanup_ephemeral_threads(
                 meta = {}
             origin = str(meta.get("reincarnate_origin") or "manual").strip().lower()
             reinc_ts = parse_iso_utc(str(agent.get("reincarnated_at") or ""))
-            is_ephemeral_clone = origin in ("auto_dm", "crash_recovery") and lc_state not in ("expired_clone", "expired_worker", "archived")
+            is_ephemeral_clone = origin in ("auto_dm", "crash_recovery", "blocked_ack_escalation") and lc_state not in ("expired_clone", "expired_worker", "archived")
 
             if not reinc_ts and not is_ephemeral_clone:
                 continue
@@ -1179,8 +1210,8 @@ def cleanup_ephemeral_threads(
                 or blockers["active_locks"] > 0
             )
 
-            # Ephemeral auto_dm / crash_recovery clone: self-clean promptly once idle (15m default) or badge expired
-            if origin in ("auto_dm", "crash_recovery") and not is_kept:
+            # Ephemeral auto_dm / crash_recovery / blocked_ack_escalation clone: self-clean promptly once idle (15m default) or badge expired
+            if origin in ("auto_dm", "crash_recovery", "blocked_ack_escalation") and not is_kept:
                 if still_busy:
                     continue
                 last_ts = max(
@@ -1621,6 +1652,42 @@ def run_lifecycle_sweep(
     return report
 
 
+def _is_local_origin_agent(agent: dict[str, Any], local_machine: str) -> bool:
+    meta = agent.get("metadata") or {}
+    if isinstance(meta, dict) and bool(meta.get("git_sync_remote")):
+        return False
+    agent_mach = str(agent.get("machine_id") or "").strip()
+    return (not agent_mach) or (agent_mach == local_machine)
+
+
+def _is_local_origin_delivery(delivery: dict[str, Any], agent: dict[str, Any], local_machine: str) -> bool:
+    if not _is_local_origin_agent(agent, local_machine):
+        return False
+    msg_origin = str(delivery.get("origin_machine") or "").strip()
+    return (not msg_origin) or (msg_origin == local_machine)
+
+
+def _is_running_state_stalled(
+    ag_conv: dict[str, Any] | None,
+    *,
+    now_ts: float,
+    stale_running_sec: float,
+    ref_created_ts: float,
+    agent_last_ts: float,
+) -> bool:
+    update_ts = parse_iso_utc(str((ag_conv or {}).get("state", {}).get("updateTime") or ""))
+    if update_ts > 0:
+        if ref_created_ts > 0 and update_ts <= ref_created_ts:
+            return True
+        return (now_ts - update_ts) >= stale_running_sec
+    eff_ts = agent_last_ts or ref_created_ts
+    if eff_ts <= 0:
+        return False
+    if ref_created_ts > 0 and eff_ts <= ref_created_ts:
+        return True
+    return (now_ts - eff_ts) >= stale_running_sec
+
+
 def detect_interrupted_threads(
     store: BoardStore,
     config_store: ConfigStore,
@@ -1629,23 +1696,29 @@ def detect_interrupted_threads(
     recency_hours: float | None = None,
     from_restart: bool = False,
 ) -> list[dict[str, Any]]:
-    """Detect threads/tasks that likely died mid-work after a crash or server restart.
+    """Detect threads/tasks that likely died mid-work or are UI-blocked on ask_question.
 
     Signals:
       - 'orphaned_in_progress_task': owns an in_progress/claimed task while silent >= silent_minutes & RUN_STATE_IDLE.
       - 'killed_standby': board status is standby (0-token listener died on restart) with waiting DMs or open tasks.
       - 'zombie_active': board status is active/busy, silent >= silent_minutes, and Antigravity runState == RUN_STATE_IDLE
         — for Antigravity, ONLY triggers when the thread actually has unfinished work (open tasks/locks/unread DMs)
-        OR when `from_restart=True` and it was genuinely active within the last 30 minutes (eliminates false-positive
-        "nothing to do" recovery spawns on old tabs that closed cleanly without a Stop hook).
+        OR when `from_restart=True` and it was genuinely active within the last 30 minutes.
+      - 'ui_blocked_require_ack_sla' / 'require_ack_sla_breached': local thread has an un-ACKed `require_ack=True`
+        (or urgent) DM/@mention older than `ack_sla_seconds` (90s) on `origin_machine == local_machine` AND
+        `state.updateTime` has not progressed past `created_at` or `stale_running_seconds` (90s).
 
-    Never flags synthetic IDs (`agent-default`), ephemeral clones/workers, currently running threads (RUN_STATE_RUNNING),
-    archived/missing Antigravity conversations, or threads that already hit the max recovery attempt cap.
+    Never flags synthetic IDs (`agent-default`), ephemeral clones/workers, healthy actively-updating
+    running threads, cross-machine threads for local spawn, archived/missing Antigravity conversations,
+    or threads that already hit the max recovery attempt cap.
     """
     cfg = config_store.load()
     min_silent_sec = max(1.0, float(silent_minutes if silent_minutes is not None else getattr(cfg, "interrupted_silent_minutes", 5.0))) * 60.0
     max_age_sec = max(1.0, float(recency_hours if recency_hours is not None else getattr(cfg, "interrupted_recency_hours", 24.0))) * 3600.0
     max_attempts = max(1, int(getattr(cfg, "interrupted_max_attempts", 2)))
+    ack_sla_sec = max(10.0, float(getattr(cfg, "ack_sla_seconds", 90.0)))
+    stale_running_sec = max(10.0, float(getattr(cfg, "stale_running_seconds", 90.0)))
+    local_machine = socket.gethostname()
     now_ts = time.time()
 
     # Map agent_id -> active in_progress/claimed tasks
@@ -1674,13 +1747,6 @@ def detect_interrupted_threads(
         if _is_ephemeral_agent(agent):
             continue
 
-        last_ts = parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or ""))
-        if not last_ts:
-            continue
-        silent_sec = now_ts - last_ts
-        if silent_sec < min_silent_sec or silent_sec > max_age_sec:
-            continue
-
         meta = agent.get("metadata") or {}
         if not isinstance(meta, dict):
             meta = {}
@@ -1691,6 +1757,27 @@ def detect_interrupted_threads(
         if last_rec_ts and (now_ts - last_rec_ts) < 1800.0:
             continue
 
+        is_local_agent = _is_local_origin_agent(agent, local_machine)
+        raw_sla = store.list_unacked_require_ack_deliveries(
+            recipient_id=aid,
+            min_age_seconds=ack_sla_sec,
+            include_urgent=True,
+            include_escalated=False,
+        )
+        local_sla_breaches = [d for d in raw_sla if _is_local_origin_delivery(d, agent, local_machine)]
+
+        last_ts = parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or ""))
+        if not last_ts and not local_sla_breaches:
+            continue
+        silent_sec = (now_ts - last_ts) if last_ts else max((float(d.get("age_seconds") or 0.0) for d in local_sla_breaches), default=0.0)
+        if not local_sla_breaches:
+            if silent_sec < min_silent_sec or silent_sec > max_age_sec:
+                continue
+        else:
+            oldest_age = max(float(d.get("age_seconds") or 0.0) for d in local_sla_breaches)
+            if oldest_age > max_age_sec:
+                continue
+
         agent_tasks = in_prog_by_agent.get(aid) or []
         blockers = store.get_agent_blockers(aid)
         host_supported = _supports_host_sidebar(agent)
@@ -1699,6 +1786,7 @@ def detect_interrupted_threads(
             or blockers["open_tasks"] > 0
             or blockers["active_locks"] > 0
             or blockers["pending_direct_messages"] > 0
+            or local_sla_breaches
         )
 
         signals: list[str] = []
@@ -1712,21 +1800,42 @@ def detect_interrupted_threads(
             signals.append("killed_standby")
         if agent_tasks:
             signals.append(f"orphaned_in_progress_task:{len(agent_tasks)}")
+        if local_sla_breaches:
+            signals.append("require_ack_sla_breached")
 
         if not signals:
             continue
 
+        blocked_classification = ""
         ag_conv = _fetch_antigravity_conv_safe(aid) if host_supported else None
         if host_supported and bridge_up:
             # Must actually exist in Antigravity (prevents recovering deleted threads or phantom test IDs)
             if ag_conv is None:
                 continue
-            run_state = str((ag_conv.get("state") or {}).get("runState") or "")
-            if run_state and run_state != "RUN_STATE_IDLE":
-                # Still genuinely running in Antigravity! Not dead.
-                continue
             if (ag_conv.get("annotations") or {}).get("archived"):
                 continue
+            run_state = str((ag_conv.get("state") or {}).get("runState") or "")
+            if run_state and run_state != "RUN_STATE_IDLE":
+                # Check if an un-ACKed require_ack SLA breach has stalled updateTime (e.g. ask_question modal)
+                stalled_running = False
+                if local_sla_breaches:
+                    for b in local_sla_breaches:
+                        b_ts = parse_iso_utc(str(b.get("created_at") or b.get("message_created_at") or ""))
+                        if _is_running_state_stalled(
+                            ag_conv,
+                            now_ts=now_ts,
+                            stale_running_sec=stale_running_sec,
+                            ref_created_ts=b_ts,
+                            agent_last_ts=last_ts,
+                        ):
+                            stalled_running = True
+                            break
+                if not stalled_running:
+                    # Still genuinely running & making progress in Antigravity! Not frozen.
+                    continue
+                blocked_classification = "ui_blocked"
+                if "ui_blocked_require_ack_sla" not in signals:
+                    signals.append("ui_blocked_require_ack_sla")
 
         findings.append(
             {
@@ -1735,13 +1844,17 @@ def detect_interrupted_threads(
                 "title": _resolve_effective_title(agent, ag_conv),
                 "client_type": client,
                 "project_name": agent.get("project_name", ""),
+                "origin_machine": agent.get("machine_id") or local_machine,
+                "is_local_machine": is_local_agent,
                 "status": status,
                 "silent_minutes": round(silent_sec / 60.0, 1),
                 "signals": signals,
+                "blocked_classification": blocked_classification,
+                "unacked_sla_deliveries": local_sla_breaches,
                 "in_progress_tasks": [{"task_id": t["task_id"], "title": t["title"], "status": t["status"]} for t in agent_tasks],
                 "pending_direct_messages": blockers["pending_direct_messages"],
                 "recovery_attempts": attempts,
-                "can_auto_recover": host_supported,
+                "can_auto_recover": host_supported and is_local_agent,
                 "current_task": agent.get("current_task", ""),
             }
         )
@@ -1811,15 +1924,27 @@ def recover_interrupted_threads(
         for c in candidates:
             aid = c["agent_id"]
             if not c["can_auto_recover"]:
-                skipped.append({"agent_id": aid, "alias": c["alias"], "reason": f"host_not_supported:{c['client_type']}"})
+                reason = "cross_machine_boundary" if not c.get("is_local_machine", True) else f"host_not_supported:{c['client_type']}"
+                skipped.append({"agent_id": aid, "alias": c["alias"], "reason": reason})
                 continue
+            is_ui_blocked = bool(
+                c.get("blocked_classification") == "ui_blocked"
+                or "ui_blocked_require_ack_sla" in c["signals"]
+                or "require_ack_sla_breached" in c["signals"]
+            )
+            sla_dels = c.get("unacked_sla_deliveries") or []
+            primary_dm = sla_dels[0] if sla_dels else None
             task_summary = "; ".join(f"{t['task_id']}: {t['title']}" for t in c["in_progress_tasks"])
-            reason_parts = [f"Crash/restart recovery ({', '.join(c['signals'])}; silent {c['silent_minutes']}m)."]
+            if is_ui_blocked:
+                reason_parts = [BLOCKED_ASK_QUESTION_NOTE, f"Signals: {', '.join(c['signals'])}."]
+            else:
+                reason_parts = [f"Crash/restart recovery ({', '.join(c['signals'])}; silent {c['silent_minutes']}m)."]
             if task_summary:
                 reason_parts.append(f"Resume in-progress task(s): {task_summary}.")
             if c.get("current_task"):
                 reason_parts.append(f"Last active work: {c['current_task'][:180]}.")
-            reason_parts.append("Verify whether work is already complete first; if unfinished, read the tail of the predecessor transcript_path to pick up cleanly.")
+            if not is_ui_blocked:
+                reason_parts.append("Verify whether work is already complete first; if unfinished, read the tail of the predecessor transcript_path to pick up cleanly.")
 
             try:
                 res = reincarnate_thread(
@@ -1827,11 +1952,17 @@ def recover_interrupted_threads(
                     config_store,
                     aid,
                     reason=" ".join(reason_parts),
+                    dm_message=primary_dm,
                     model=model,
-                    origin="crash_recovery",  # Ephemeral: does NOT clone ★ star; self-cleans once idle unless human interacts!
+                    origin="blocked_ack_escalation" if is_ui_blocked else "crash_recovery",
                 )
                 if res.get("status") == "reincarnated":
                     new_id = res["successor_id"]
+                    for b in sla_dels:
+                        try:
+                            store.mark_delivery_ack_sla_escalated(b["message_id"], aid, successor_id=new_id, escalated_at=now)
+                        except Exception:
+                            pass
                     for t in c["in_progress_tasks"]:
                         try:
                             store.update_task(t["task_id"], actor_id=new_id, assigned_to=new_id, claimed_by=new_id)
@@ -1842,6 +1973,8 @@ def recover_interrupted_threads(
                     old_meta["recovery_attempts"] = int(old_meta.get("recovery_attempts") or 0) + 1
                     old_meta["last_recovery_at"] = now
                     old_meta["recovered_by_successor"] = new_id
+                    if is_ui_blocked:
+                        old_meta["ack_sla_escalated_at"] = now
                     store.register_agent(aid, status="idle", metadata=old_meta, auto_join_general=False)
                     recovered.append({**res, "signals": c["signals"], "transferred_tasks": [t["task_id"] for t in c["in_progress_tasks"]]})
                 else:
@@ -1856,6 +1989,223 @@ def recover_interrupted_threads(
             "recovered": recovered,
             "skipped": skipped,
         }
+
+
+def run_ack_sla_watchdog(
+    store: BoardStore,
+    config_store: ConfigStore,
+    *,
+    dry_run: bool = False,
+    sla_seconds: float | None = None,
+    stale_running_seconds: float | None = None,
+    model: str = "",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Periodic fast watchdog (30s-45s) for un-ACKed require_ack/urgent DMs & @mentions.
+
+    - Checks `state IN ('pending', 'delivered')` (covering `hooks.py:266` pre-ACK delivery marking).
+    - Enforces STRICT machine-local boundary (`origin_machine == local_machine` and local agent).
+    - Inspects Antigravity `GetConversation` (`runState` + `state.updateTime` staleness):
+      healthy running threads with fresh `updateTime` are NEVER interrupted;
+      stalled running threads are classified as `ui_blocked` and trigger at most ONE
+      guarded continuation (`origin="blocked_ack_escalation"`) protected by `_RECOVERY_LOCK`,
+      `try_claim_reincarnation_slot`, loop-depth cap, and per-message `ack_sla_escalated_at` stamp.
+    """
+    cfg = config_store.load()
+    if not force and not bool(getattr(cfg, "auto_escalate_blocked_ack", True)):
+        return {
+            "status": "disabled",
+            "dry_run": bool(dry_run),
+            "auto_escalate_blocked_ack": False,
+            "escalated_count": 0,
+            "escalated": [],
+            "skipped": [],
+        }
+
+    sla_sec = max(10.0, float(sla_seconds if sla_seconds is not None else getattr(cfg, "ack_sla_seconds", 90.0)))
+    stale_sec = max(10.0, float(stale_running_seconds if stale_running_seconds is not None else getattr(cfg, "stale_running_seconds", 90.0)))
+    local_machine = socket.gethostname()
+    bridge_up = is_conversation_service_available()
+
+    def _run_pass() -> dict[str, Any]:
+        now_ts = time.time()
+        now_iso = utc_now()
+        breaches = store.list_unacked_require_ack_deliveries(
+            min_age_seconds=sla_sec,
+            include_urgent=True,
+            include_escalated=False,
+        )
+        by_recipient: dict[str, list[dict[str, Any]]] = {}
+        for b in breaches:
+            by_recipient.setdefault(str(b["recipient_id"]), []).append(b)
+
+        candidates: list[dict[str, Any]] = []
+        escalated: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+
+        for rec_id, items in by_recipient.items():
+            agent = store.get_agent(rec_id)
+            if not agent:
+                skipped.append({"agent_id": rec_id, "reason": "unknown_agent"})
+                continue
+            if _is_synthetic_agent_id(rec_id) or str(agent.get("client_type") or "").lower() == "human":
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "synthetic_or_human"})
+                continue
+            if str(agent.get("status") or "").lower() in ("archived", "completed"):
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "archived_or_completed"})
+                continue
+            if _is_ephemeral_agent(agent):
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "ephemeral_target"})
+                continue
+
+            local_items = [b for b in items if _is_local_origin_delivery(b, agent, local_machine)]
+            if not local_items:
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "cross_machine_boundary"})
+                continue
+
+            host_supported = _supports_host_sidebar(agent)
+            ag_conv = _fetch_antigravity_conv_safe(rec_id) if (host_supported and bridge_up) else None
+            last_ts = parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or ""))
+            primary = local_items[0]
+            b_ts = parse_iso_utc(str(primary.get("created_at") or primary.get("message_created_at") or ""))
+            classification = "idle_unacked_sla"
+
+            if host_supported and bridge_up:
+                if ag_conv is None or (ag_conv.get("annotations") or {}).get("archived"):
+                    skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "not_found_or_archived"})
+                    continue
+                run_state = str((ag_conv.get("state") or {}).get("runState") or "")
+                if run_state and run_state != "RUN_STATE_IDLE":
+                    if not _is_running_state_stalled(
+                        ag_conv,
+                        now_ts=now_ts,
+                        stale_running_sec=stale_sec,
+                        ref_created_ts=b_ts,
+                        agent_last_ts=last_ts,
+                    ):
+                        skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "running_fresh_update_time", "run_state": run_state})
+                        continue
+                    classification = "ui_blocked"
+                else:
+                    if last_ts > b_ts and (now_ts - last_ts) < stale_sec:
+                        skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "recent_agent_activity"})
+                        continue
+                    classification = "idle_unacked_sla"
+
+            if dry_run:
+                candidates.append(
+                    {
+                        "agent_id": rec_id,
+                        "alias": agent.get("alias", ""),
+                        "classification": classification,
+                        "can_auto_recover": host_supported,
+                        "message_ids": [b["message_id"] for b in local_items],
+                        "oldest_age_seconds": primary.get("age_seconds", 0.0),
+                    }
+                )
+                continue
+
+            def _notify_sender(succ_id: str, note_text: str) -> None:
+                sid = str(primary.get("sender_id") or "").strip()
+                if not sid or _is_synthetic_agent_id(sid):
+                    return
+                s_ag = store.get_agent(sid)
+                if not s_ag or _is_ephemeral_agent(s_ag):
+                    return
+                try:
+                    store.send_message(
+                        sender_id="system",
+                        scope="dm",
+                        recipient_id=sid,
+                        subject=f"ACK SLA Breach ({primary['message_id']} -> @{agent.get('alias', rec_id)})",
+                        body=note_text,
+                        priority="normal",
+                        wake_policy="queue",
+                        metadata={"ack_sla_breach": True, "original_message_id": primary["message_id"], "successor_id": succ_id},
+                    )
+                except Exception:
+                    pass
+
+            if not host_supported:
+                for b in local_items:
+                    store.mark_delivery_ack_sla_escalated(b["message_id"], rec_id, successor_id="", escalated_at=now_iso)
+                _notify_sender(
+                    "",
+                    f"Message {primary['message_id']} to @{agent.get('alias', rec_id)} ({agent.get('client_type')}) remained un-ACKed past {sla_sec:g}s; non-Antigravity host cannot be auto-reincarnated locally.",
+                )
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": f"host_not_supported:{agent.get('client_type')}"})
+                continue
+
+            if not bridge_up:
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": "bridge_unavailable"})
+                continue
+
+            reason_txt = (
+                f"{classification}: un-ACKed delivery {primary['message_id']} "
+                f"({primary.get('age_seconds', 0)}s >= {sla_sec:g}s). {BLOCKED_ASK_QUESTION_NOTE}"
+            )
+            res = reincarnate_thread(
+                store,
+                config_store,
+                rec_id,
+                dm_message=primary,
+                reason=reason_txt,
+                model=model,
+                origin="blocked_ack_escalation",
+            )
+            if res.get("status") == "reincarnated":
+                succ_id = res["successor_id"]
+                for b in local_items:
+                    store.mark_delivery_ack_sla_escalated(b["message_id"], rec_id, successor_id=succ_id, escalated_at=now_iso)
+                old_ag = store.get_agent(rec_id) or {}
+                old_meta = dict(old_ag.get("metadata") or {})
+                old_meta["ack_sla_escalated_at"] = now_iso
+                old_meta["ack_sla_successor_id"] = succ_id
+                store.register_agent(rec_id, metadata=old_meta, auto_join_general=False)
+                _notify_sender(
+                    succ_id,
+                    f"Target @{agent.get('alias', rec_id)} was {classification} (un-ACKed {primary['message_id']} > {sla_sec:g}s). Spawned guarded continuation successor {succ_id}.",
+                )
+                escalated.append(
+                    {
+                        **res,
+                        "classification": classification,
+                        "message_ids": [b["message_id"] for b in local_items],
+                    }
+                )
+            elif res.get("status") in ("already_reincarnated_recently", "blocked_loop_guard", "blocked_ephemeral_target"):
+                succ_id = str(res.get("successor_id") or "")
+                for b in local_items:
+                    store.mark_delivery_ack_sla_escalated(b["message_id"], rec_id, successor_id=succ_id, escalated_at=now_iso)
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": res.get("status"), "successor_id": succ_id})
+            else:
+                skipped.append({"agent_id": rec_id, "alias": agent.get("alias", ""), "reason": res.get("status"), "detail": res.get("reason", "")})
+
+        if dry_run:
+            return {
+                "status": "dry_run",
+                "dry_run": True,
+                "sla_seconds": sla_sec,
+                "stale_running_seconds": stale_sec,
+                "candidate_count": len(candidates),
+                "candidates": candidates,
+                "skipped": skipped,
+            }
+        return {
+            "status": "checked",
+            "dry_run": False,
+            "sla_seconds": sla_sec,
+            "stale_running_seconds": stale_sec,
+            "escalated_count": len(escalated),
+            "skipped_count": len(skipped),
+            "escalated": escalated,
+            "skipped": skipped,
+        }
+
+    if dry_run:
+        return _run_pass()
+    with _RECOVERY_LOCK:
+        return _run_pass()
 
 
 def extract_compact_transcript_digest(
@@ -2310,6 +2660,10 @@ def get_lifecycle_status(store: BoardStore, config_store: ConfigStore) -> dict[s
             "interrupted_silent_minutes": float(getattr(cfg, "interrupted_silent_minutes", 5.0)),
             "interrupted_recency_hours": float(getattr(cfg, "interrupted_recency_hours", 24.0)),
             "interrupted_max_attempts": int(getattr(cfg, "interrupted_max_attempts", 2)),
+            "ack_sla_seconds": float(getattr(cfg, "ack_sla_seconds", 90.0)),
+            "stale_running_seconds": float(getattr(cfg, "stale_running_seconds", 90.0)),
+            "ack_watchdog_interval_seconds": float(getattr(cfg, "ack_watchdog_interval_seconds", 35.0)),
+            "auto_escalate_blocked_ack": bool(getattr(cfg, "auto_escalate_blocked_ack", True)),
             "delivery_expire_idle_hours": float(cfg.delivery_expire_idle_hours),
             "supported_sidebar_hosts": ["antigravity"],
             "excluded_from_auto_archive": [

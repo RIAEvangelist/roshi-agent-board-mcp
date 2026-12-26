@@ -65,6 +65,7 @@ from .lifecycle import (
     mark_thread_for_archive,
     recover_interrupted_threads,
     reincarnate_thread,
+    run_ack_sla_watchdog,
     run_lifecycle_sweep,
     search_board_fuzzy,
     search_threads_for_reincarnation,
@@ -1629,6 +1630,9 @@ def manage_thread_lifecycle(
     auto_restart_interrupted: bool | None = None,
     interrupted_silent_minutes: float | None = None,
     interrupted_recency_hours: float | None = None,
+    ack_sla_seconds: float | None = None,
+    stale_running_seconds: float | None = None,
+    auto_escalate_blocked_ack: bool | None = None,
     delivery_expire_idle_hours: float | None = None,
     title: str = "",
     goal: str = "",
@@ -1686,6 +1690,12 @@ def manage_thread_lifecycle(
             updates["interrupted_silent_minutes"] = max(1.0, float(interrupted_silent_minutes))
         if interrupted_recency_hours is not None:
             updates["interrupted_recency_hours"] = max(1.0, float(interrupted_recency_hours))
+        if ack_sla_seconds is not None:
+            updates["ack_sla_seconds"] = max(10.0, float(ack_sla_seconds))
+        if stale_running_seconds is not None:
+            updates["stale_running_seconds"] = max(10.0, float(stale_running_seconds))
+        if auto_escalate_blocked_ack is not None:
+            updates["auto_escalate_blocked_ack"] = bool(auto_escalate_blocked_ack)
         if delivery_expire_idle_hours is not None:
             updates["delivery_expire_idle_hours"] = max(0.0, float(delivery_expire_idle_hours))
         if updates:
@@ -1797,6 +1807,16 @@ def manage_thread_lifecycle(
         )
     if act == "sweep":
         return run_lifecycle_sweep(store, config_store, dry_run=bool(dry_run), include_delivery_sweep=True)
+    if act == "ack_watchdog":
+        return run_ack_sla_watchdog(
+            store,
+            config_store,
+            dry_run=bool(dry_run),
+            sla_seconds=ack_sla_seconds,
+            stale_running_seconds=stale_running_seconds,
+            model=model,
+            force=bool(force),
+        )
 
     return get_lifecycle_status(store, config_store)
 

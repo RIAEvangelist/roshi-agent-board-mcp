@@ -115,6 +115,10 @@ class BoardSettings:
     interrupted_silent_minutes: float = 5.0
     interrupted_recency_hours: float = 24.0
     interrupted_max_attempts: int = 2
+    ack_sla_seconds: float = 90.0
+    stale_running_seconds: float = 90.0
+    ack_watchdog_interval_seconds: float = 35.0
+    auto_escalate_blocked_ack: bool = True
     delivery_expire_idle_hours: float = 2.0
     default_channels: list[str] = field(default_factory=lambda: ["general", "announcements"])
 

@@ -66,6 +66,7 @@ from .lifecycle import (
     mark_thread_for_archive,
     recover_interrupted_threads,
     reincarnate_thread,
+    run_ack_sla_watchdog,
     run_lifecycle_sweep,
     search_board_fuzzy,
     search_threads_for_reincarnation,
@@ -4247,6 +4248,11 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                     self._send_json({"count": len(cands), "recoverable_count": sum(1 for c in cands if c["can_auto_recover"]), "candidates": cands})
                     return
 
+                if path == "/api/lifecycle/ack-watchdog":
+                    sla = float(qs["sla_seconds"][0]) if qs.get("sla_seconds") else None
+                    self._send_json(run_ack_sla_watchdog(store, config_store, dry_run=True, sla_seconds=sla))
+                    return
+
                 if path == "/api/git-boards/sangha":
                     boards = store.list_git_boards()
                     req_board = (qs.get("board", [""])[0] or "").strip().lower()
@@ -4791,6 +4797,10 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         ("worker_idle_delete_minutes", float),
                         ("interrupted_silent_minutes", float),
                         ("interrupted_recency_hours", float),
+                        ("ack_sla_seconds", float),
+                        ("stale_running_seconds", float),
+                        ("ack_watchdog_interval_seconds", float),
+                        ("auto_escalate_blocked_ack", bool),
                         ("delivery_expire_idle_hours", float),
                     ):
                         if k in body and body[k] is not None:
@@ -4854,6 +4864,19 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         exclude_agent_ids=list(ex_ids) if isinstance(ex_ids, list) else None,
                         silent_minutes=float(body["silent_minutes"]) if body.get("silent_minutes") is not None else None,
                         model=str(body.get("model") or ""),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/ack-watchdog":
+                    res = run_ack_sla_watchdog(
+                        store,
+                        config_store,
+                        dry_run=bool(body.get("dry_run", True)),
+                        sla_seconds=float(body["sla_seconds"]) if body.get("sla_seconds") is not None else None,
+                        stale_running_seconds=float(body["stale_running_seconds"]) if body.get("stale_running_seconds") is not None else None,
+                        model=str(body.get("model") or ""),
+                        force=bool(body.get("force", False)),
                     )
                     self._send_json(res)
                     return
@@ -5373,11 +5396,21 @@ def run_daemon_foreground(
 
     def _auto_sync_loop() -> None:
         last_run: dict[str, float] = {}
+        last_ack_sla_check = 0.0
         last_ephemeral_cleanup = 0.0
         last_lifecycle_sweep = 0.0
         while not stop_evt.is_set():
             try:
                 now_m = time.monotonic()
+                cfg_loop = cs.load()
+                ack_interval = max(15.0, min(60.0, float(getattr(cfg_loop, "ack_watchdog_interval_seconds", 35.0))))
+                # Fast 30s-45s SLA watchdog for un-ACKed require_ack/urgent DMs & UI-blocked ask_question threads
+                if now_m - last_ack_sla_check >= ack_interval:
+                    last_ack_sla_check = now_m
+                    try:
+                        run_ack_sla_watchdog(db_for_sync, cs, dry_run=False)
+                    except Exception:
+                        pass
                 # Fast ephemeral cleanup every 2 minutes so finished 🔥/🤖 clones self-clean promptly!
                 if now_m - last_ephemeral_cleanup >= 120.0:
                     last_ephemeral_cleanup = now_m

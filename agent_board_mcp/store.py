@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS message_deliveries (
     delivered_at TEXT NOT NULL DEFAULT '',
     read_at TEXT NOT NULL DEFAULT '',
     acked_at TEXT NOT NULL DEFAULT '',
+    ack_sla_escalated_at TEXT NOT NULL DEFAULT '',
+    escalation_successor_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     PRIMARY KEY (message_id, recipient_id)
 );
@@ -523,6 +525,8 @@ class BoardStore:
             ("messages", "external_action_authorized", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "approval_ref", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "screening_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("message_deliveries", "ack_sla_escalated_at", "TEXT NOT NULL DEFAULT ''"),
+            ("message_deliveries", "escalation_successor_id", "TEXT NOT NULL DEFAULT ''"),
             ("git_boards", "agent_export_mode", "TEXT NOT NULL DEFAULT 'all'"),
             ("git_boards", "resource_namespaces_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("git_boards", "include_tasks", "INTEGER NOT NULL DEFAULT 1"),
@@ -3774,6 +3778,134 @@ class BoardStore:
         with self._connect() as conn:
             cur = conn.execute(f"UPDATE message_deliveries SET state = 'expired' WHERE {where}", params)
             return int(cur.rowcount)
+
+    def list_unacked_require_ack_deliveries(
+        self,
+        *,
+        recipient_id: str = "",
+        min_age_seconds: float = 90.0,
+        include_urgent: bool = True,
+        include_escalated: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List un-ACKed require_ack (or urgent) direct DM/@mention deliveries past SLA.
+
+        Includes both 'pending' and 'delivered' states because hooks mark injected
+        deliveries as 'delivered' before an explicit read/ack occurs.
+        """
+        now_ts = time.time()
+        now_iso = utc_from_ts(now_ts)
+        clauses = [
+            "d.state IN ('pending', 'delivered')",
+            "COALESCE(d.acked_at, '') = ''",
+            "COALESCE(a.is_subagent, 0) = 0",
+            "(m.scope = 'dm' OR d.match_reason = 'dm' OR (d.match_reason LIKE 'mention:@%' AND d.match_reason != 'mention:@all'))",
+            "(m.expires_at = '' OR m.expires_at > ?)",
+        ]
+        params: list[Any] = [now_iso]
+        if include_urgent:
+            clauses.append("(COALESCE(m.require_ack, 0) = 1 OR m.priority = 'urgent')")
+        else:
+            clauses.append("COALESCE(m.require_ack, 0) = 1")
+        if not include_escalated:
+            clauses.append("COALESCE(d.ack_sla_escalated_at, '') = ''")
+        if recipient_id.strip():
+            resolved = self.resolve_agent_id(recipient_id) or recipient_id.strip()
+            clauses.append("d.recipient_id = ?")
+            params.append(resolved)
+        params.append(max(1, min(int(limit or 100), 250)))
+        sql = f"""
+            SELECT
+                d.message_id, d.recipient_id, d.match_reason, d.delivery_mode, d.state,
+                d.delivered_at, d.read_at, d.acked_at, d.created_at AS delivery_created_at,
+                d.ack_sla_escalated_at, d.escalation_successor_id,
+                m.sender_id, m.sender_alias, m.sender_client, m.scope, m.channel_name,
+                m.topic, m.subject, m.body, m.priority, m.require_ack, m.origin_machine,
+                m.metadata_json, m.created_at AS message_created_at,
+                COALESCE(a.alias, d.recipient_id) AS recipient_alias,
+                COALESCE(a.client_type, '') AS recipient_client_type,
+                COALESCE(a.status, 'offline') AS recipient_status,
+                COALESCE(a.machine_id, '') AS recipient_machine_id
+            FROM message_deliveries d
+            JOIN messages m ON m.message_id = d.message_id
+            LEFT JOIN agents a ON a.agent_id = d.recipient_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY d.created_at ASC
+            LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        out: list[dict[str, Any]] = []
+        min_age = max(0.0, float(min_age_seconds))
+        for r in rows:
+            ts_str = str(r["delivery_created_at"] or r["message_created_at"] or "").strip()
+            created_ts = 0.0
+            if ts_str:
+                try:
+                    raw = ts_str[:-1] + "+00:00" if ts_str.endswith("Z") else ts_str
+                    created_ts = datetime.fromisoformat(raw).timestamp()
+                except Exception:
+                    created_ts = 0.0
+            age_sec = (now_ts - created_ts) if created_ts > 0 else 0.0
+            if age_sec < min_age:
+                continue
+            out.append(
+                {
+                    "message_id": r["message_id"],
+                    "recipient_id": r["recipient_id"],
+                    "recipient_alias": r["recipient_alias"],
+                    "recipient_client_type": r["recipient_client_type"],
+                    "recipient_status": r["recipient_status"],
+                    "recipient_machine_id": r["recipient_machine_id"],
+                    "sender_id": r["sender_id"],
+                    "sender_alias": r["sender_alias"],
+                    "sender_client": r["sender_client"],
+                    "scope": r["scope"],
+                    "channel_name": r["channel_name"],
+                    "topic": r["topic"],
+                    "subject": r["subject"],
+                    "body": r["body"],
+                    "priority": r["priority"],
+                    "require_ack": bool(r["require_ack"]),
+                    "origin_machine": r["origin_machine"],
+                    "metadata": _json_loads(r["metadata_json"], {}),
+                    "match_reason": r["match_reason"],
+                    "delivery_mode": r["delivery_mode"],
+                    "delivery_state": r["state"],
+                    "delivered_at": r["delivered_at"],
+                    "created_at": r["delivery_created_at"],
+                    "message_created_at": r["message_created_at"],
+                    "age_seconds": round(age_sec, 1),
+                    "ack_sla_escalated_at": r["ack_sla_escalated_at"],
+                    "escalation_successor_id": r["escalation_successor_id"],
+                }
+            )
+        return out
+
+    def mark_delivery_ack_sla_escalated(
+        self,
+        message_id: str,
+        recipient_id: str,
+        *,
+        successor_id: str = "",
+        escalated_at: str = "",
+    ) -> bool:
+        """Atomically stamp a delivery as SLA-escalated so duplicate sweeps never cascade."""
+        ts = escalated_at.strip() or utc_now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE message_deliveries
+                SET ack_sla_escalated_at = ?,
+                    escalation_successor_id = ?
+                WHERE message_id = ?
+                  AND recipient_id = ?
+                  AND COALESCE(ack_sla_escalated_at, '') = ''
+                """,
+                (ts, successor_id.strip(), message_id, recipient_id),
+            )
+            return int(cur.rowcount) > 0
 
     # ------------------------------------------------------------------
     # Git-Backed Sync Boards (Cross-Machine & Whole-Team Federation)
