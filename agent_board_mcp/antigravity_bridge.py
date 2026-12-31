@@ -363,6 +363,48 @@ def list_antigravity_conversations(
     )
 
 
+def list_all_antigravity_conversations(
+    *,
+    include_archived: bool = False,
+    max_pages: int = 10,
+    page_size: int = 100,
+    timeout: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Paginate through Antigravity ListConversations using nextPageToken (up to max_pages)."""
+    all_convs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    token = ""
+    for _ in range(max(1, int(max_pages))):
+        resp = list_antigravity_conversations(
+            page_size=page_size,
+            include_archived=include_archived,
+            page_token=token,
+            timeout=timeout,
+        )
+        batch = resp.get("conversations") or []
+        for conv in batch:
+            cid = str(conv.get("id") or "").strip()
+            if cid and cid not in seen_ids:
+                seen_ids.add(cid)
+                all_convs.append(conv)
+        token = str(resp.get("nextPageToken") or "").strip()
+        if not token or not batch:
+            break
+    return all_convs
+
+
+def is_conversation_not_found_error(exc: Exception) -> bool:
+    """Return True only when an Antigravity ConversationService error indicates the conversation is already gone."""
+    msg = str(exc or "").lower()
+    return (
+        "http 404" in msg
+        or '"code": "not_found"' in msg
+        or '"code":"not_found"' in msg
+        or "not_found" in msg
+        or "conversation not found" in msg
+    )
+
+
 def get_antigravity_conversation(conversation_id: str) -> dict[str, Any]:
     return _call_conversation_service("GetConversation", {"conversationId": conversation_id})
 

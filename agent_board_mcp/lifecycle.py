@@ -30,11 +30,12 @@ from .antigravity_bridge import (
     delete_antigravity_conversation,
     get_antigravity_conversation,
     get_bridge_status,
+    is_conversation_not_found_error,
     is_conversation_service_available,
     list_antigravity_conversations,
     update_antigravity_conversation,
 )
-from .config import BoardSettings, ConfigStore
+from .config import BoardSettings, ConfigStore, get_db_path
 from .store import BoardStore, utc_now
 
 STAR_MARKERS = ("⭐", "✨", "★")
@@ -94,7 +95,7 @@ def _is_ephemeral_agent(agent: dict[str, Any] | None) -> bool:
         return True
     if origin in _EPHEMERAL_ORIGINS:
         return True
-    if bool(agent.get("predecessor_id")) and origin not in ("manual", "promoted_normal"):
+    if bool(agent.get("predecessor_id")) and origin not in ("manual", "promoted_normal", "context_rotation"):
         return True
     return False
 
@@ -203,6 +204,34 @@ def _fetch_antigravity_conv_safe(agent_id: str) -> dict[str, Any] | None:
         return get_antigravity_conversation(agent_id)
     except Exception:
         return None
+
+
+def _list_all_ag_conversations(
+    *,
+    include_archived: bool = False,
+    max_pages: int = 10,
+    page_size: int = 100,
+    timeout: float = 8.0,
+) -> list[dict[str, Any]]:
+    """Paginate Antigravity ListConversations via lifecycle.list_antigravity_conversations (mock-safe)."""
+    all_convs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    token = ""
+    for _ in range(max(1, int(max_pages))):
+        kwargs: dict[str, Any] = {"page_size": page_size, "include_archived": include_archived, "timeout": timeout}
+        if token:
+            kwargs["page_token"] = token
+        resp = list_antigravity_conversations(**kwargs)
+        batch = list((resp or {}).get("conversations") or [])
+        for conv in batch:
+            cid = str(conv.get("id") or "").strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                all_convs.append(conv)
+        token = str((resp or {}).get("nextPageToken") or "").strip()
+        if not token or not batch:
+            break
+    return all_convs
 
 
 def _resolve_effective_title(agent: dict[str, Any], ag_conv: dict[str, Any] | None = None) -> str:
@@ -525,7 +554,7 @@ def promote_on_human_interaction(store: BoardStore, config_store: ConfigStore, a
     origin = str(meta.get("reincarnate_origin") or "").strip().lower()
     is_reinc_or_worker = (
         lc_state in ("reincarnated", "ephemeral_worker")
-        or origin in ("auto_dm", "crash_recovery", "manual", "ephemeral_worker")
+        or origin in ("auto_dm", "crash_recovery", "manual", "ephemeral_worker", "context_rotation")
         or bool(agent.get("reincarnated_at"))
     )
     if not is_reinc_or_worker or bool(meta.get("human_interacted")):
@@ -676,7 +705,7 @@ def search_threads_for_reincarnation(
     candidates: dict[str, dict[str, Any]] = {}
 
     # 1. Board agents + recent messages/tasks context
-    board_agents = [a for a in store.list_agents(include_offline=True, limit=1000) if not a.get("is_subagent")]
+    board_agents = store.list_all_agents(include_subagents=False, include_offline=True)
     for a in board_agents:
         aid = a["agent_id"]
         title = _resolve_effective_title(a)
@@ -1148,6 +1177,7 @@ def cleanup_ephemeral_threads(
     dry_run: bool = False,
     force_all_idle: bool = False,
     purge_expired_rows: bool = False,
+    reconcile_sidebar_orphans: bool | None = None,
 ) -> dict[str, Any]:
     """Fast, lightweight cleanup pass for ephemeral 🔥 clones, temporary 🤖 workers, manual 🔥 badges,
     expired Board rows, and stale zombie-active Antigravity statuses.
@@ -1160,6 +1190,7 @@ def cleanup_ephemeral_threads(
     badge_sec = max(0.05, float(cfg.reincarnate_badge_hours)) * 3600.0
     ephemeral_idle_sec = max(1.0, float(getattr(cfg, "ephemeral_clone_idle_minutes", 15.0))) * 60.0
     default_worker_idle_min = max(1.0, float(getattr(cfg, "worker_idle_delete_minutes", 30.0)))
+    stale_worker_task_sec = max(1.0, float(getattr(cfg, "worker_stale_task_hours", 24.0))) * 3600.0
     star_char = (cfg.star_prefix or "★").strip() or "★"
     cleanup_mode = str(getattr(cfg, "auto_reincarnate_cleanup", "delete") or "delete").strip().lower()
 
@@ -1168,12 +1199,31 @@ def cleanup_ephemeral_threads(
         "phoenix_badges_cleared": [],
         "ephemeral_clones_cleaned": [],
         "ephemeral_workers_cleaned": [],
+        "orphaned_sidebar_workers_cleaned": [],
+        "stale_worker_tasks_closed": [],
         "board_rows_purged": [],
         "stale_active_reconciled": [],
+        "delete_errors": [],
     }
 
+    def _delete_or_archive_host_conv(cid: str, *, mode: str, clean_title: str) -> tuple[bool, str]:
+        """Execute host DeleteConversation / UpdateConversation and NEVER swallow real transport failures."""
+        if not is_conversation_service_available():
+            return (False, "bridge_unavailable")
+        try:
+            if mode == "archive":
+                update_antigravity_conversation(cid, title=clean_title, archived=True)
+            else:
+                delete_antigravity_conversation(cid)
+            return (True, "")
+        except Exception as exc:
+            if is_conversation_not_found_error(exc):
+                return (True, "already_not_found")
+            return (False, str(exc))
+
     with _LIFECYCLE_LOCK:
-        agents = [a for a in store.list_agents(include_offline=True, limit=1000) if not a.get("is_subagent")]
+        agents = store.list_all_agents(include_subagents=False, include_offline=True)
+        known_agent_ids = {a["agent_id"] for a in agents}
 
         # A. Ephemeral 🔥 clones (auto_dm / crash_recovery) & manual 🔥 badge expiration
         for agent in agents:
@@ -1226,14 +1276,11 @@ def cleanup_ephemeral_threads(
                 if not dry_run:
                     if bool(getattr(cfg, "worker_snapshot_before_delete", True)):
                         digest_key = _snapshot_worker_digest_to_board(store, agent, clean_title=clean_title, kind=f"{origin}_clone")
-                    if host_supported and is_conversation_service_available():
-                        try:
-                            if cleanup_mode == "archive":
-                                update_antigravity_conversation(aid, title=clean_title, archived=True)
-                            else:
-                                delete_antigravity_conversation(aid)
-                        except Exception:
-                            pass
+                    if host_supported:
+                        ok_del, err_del = _delete_or_archive_host_conv(aid, mode=cleanup_mode, clean_title=clean_title)
+                        if not ok_del:
+                            out["delete_errors"].append({"agent_id": aid, "alias": agent["alias"], "kind": origin, "error": err_del})
+                            continue
                     if purge_expired_rows and cleanup_mode != "archive":
                         if store.purge_ephemeral_agent(aid):
                             out["board_rows_purged"].append(aid)
@@ -1252,7 +1299,7 @@ def cleanup_ephemeral_threads(
                 )
                 continue
 
-            # Manual reincarnation (or user-starred/interacted clone): strip 🔥 after 3h and keep permanently!
+            # Manual / context_rotation permanent successor (or user-starred/interacted clone): strip 🔥 after 3h and keep permanently!
             if not reinc_ts or (now_ts - reinc_ts) < badge_sec:
                 continue
             inherit_star = bool(meta.get("inherit_star")) or is_kept
@@ -1314,14 +1361,39 @@ def cleanup_ephemeral_threads(
                     )
                 continue
 
-            blockers = store.get_agent_blockers(aid)
-            if (run_state and run_state != "RUN_STATE_IDLE") or blockers["open_tasks"] > 0 or blockers["active_locks"] > 0:
-                continue
             idle_min = max(1.0, float(meta.get("idle_delete_minutes") or default_worker_idle_min))
             last_ts = max(
                 parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or "")),
                 parse_iso_utc(str((ag_conv or {}).get("state", {}).get("updateTime") or "")),
             )
+            blockers = store.get_agent_blockers(aid)
+            if (run_state and run_state != "RUN_STATE_IDLE") or blockers["active_locks"] > 0:
+                continue
+            if blockers["open_tasks"] > 0:
+                # Guard: if a temporary worker has been RUN_STATE_IDLE & silent >= worker_stale_task_hours (default 24h),
+                # auto-close its abandoned open/in_progress Board tasks so it never hangs in the sidebar permanently!
+                stale_task_due = bool(last_ts and (now_ts - last_ts) >= stale_worker_task_sec)
+                if not (force_all_idle or stale_task_due):
+                    continue
+                if not dry_run:
+                    for t in store.list_tasks(limit=200):
+                        if t.get("status") in ("open", "claimed", "in_progress", "blocked") and (
+                            t.get("assigned_to") in (aid, f"@{agent['alias']}")
+                            or t.get("claimed_by") in (aid, f"@{agent['alias']}")
+                        ):
+                            try:
+                                store.update_task(
+                                    t["task_id"],
+                                    actor_id=aid,
+                                    status="completed",
+                                    result_summary=(
+                                        (t.get("result_summary") or "").strip()
+                                        or f"Auto-closed stale temporary worker task after idle timeout (>{stale_worker_task_sec/3600.0:g}h)."
+                                    ),
+                                )
+                                out["stale_worker_tasks_closed"].append(t["task_id"])
+                            except Exception:
+                                pass
             if not force_all_idle and (not last_ts or (now_ts - last_ts) < idle_min * 60.0):
                 continue
 
@@ -1329,11 +1401,11 @@ def cleanup_ephemeral_threads(
             if not dry_run:
                 if bool(getattr(cfg, "worker_snapshot_before_delete", True)):
                     digest_key = _snapshot_worker_digest_to_board(store, agent, clean_title=clean_title, kind="ephemeral_worker")
-                if host_supported and is_conversation_service_available():
-                    try:
-                        delete_antigravity_conversation(aid)
-                    except Exception:
-                        pass
+                if host_supported:
+                    ok_del, err_del = _delete_or_archive_host_conv(aid, mode="delete", clean_title=clean_title)
+                    if not ok_del:
+                        out["delete_errors"].append({"agent_id": aid, "alias": agent["alias"], "kind": "ephemeral_worker", "error": err_del})
+                        continue
                 if purge_expired_rows:
                     if store.purge_ephemeral_agent(aid):
                         out["board_rows_purged"].append(aid)
@@ -1349,6 +1421,64 @@ def cleanup_ephemeral_threads(
             out["ephemeral_workers_cleaned"].append(
                 {"agent_id": aid, "alias": agent["alias"], "title": clean_title, "digest_key": digest_key}
             )
+
+        # B2. Reconcile orphaned 🤖 temporary workers still sitting in Antigravity sidebar after board.db purge.
+        #     Safety invariant: only reconcile against the live Antigravity sidebar when operating on the
+        #     canonical board.db (or when explicitly requested via reconcile_sidebar_orphans=True), so an
+        #     isolated temp/staging BoardStore can NEVER treat live machine workers as orphaned!
+        should_reconcile_orphans = (
+            bool(reconcile_sidebar_orphans)
+            if reconcile_sidebar_orphans is not None
+            else (Path(store.db_path).resolve() == get_db_path().resolve())
+        )
+        if should_reconcile_orphans and is_conversation_service_available():
+            try:
+                live_convs = _list_all_ag_conversations(include_archived=False, max_pages=10, page_size=100, timeout=8.0)
+            except Exception:
+                live_convs = []
+            for conv in live_convs:
+                cid = str(conv.get("id") or "").strip()
+                if not cid or cid in known_agent_ids:
+                    continue
+                ann = conv.get("annotations") or {}
+                st = conv.get("state") or {}
+                md = conv.get("metadata") or {}
+                if ann.get("archived") or ann.get("starred") or ann.get("pinned"):
+                    continue
+                raw_title = str(ann.get("title") or st.get("summary") or "").strip()
+                tags = {str(x).strip().lower() for x in (list(ann.get("tags") or []) + list(md.get("tags") or []))}
+                is_worker_sidebar = any(raw_title.startswith(m) for m in WORKER_MARKERS) or ("ephemeral-worker" in tags)
+                if not is_worker_sidebar:
+                    continue
+                if detect_title_markers(raw_title)["has_star"]:
+                    continue
+                run_state = str(st.get("runState") or "")
+                if run_state and run_state != "RUN_STATE_IDLE":
+                    continue
+                upd_ts = parse_iso_utc(str(st.get("updateTime") or md.get("createTime") or ""))
+                if not force_all_idle and (not upd_ts or (now_ts - upd_ts) < default_worker_idle_min * 60.0):
+                    continue
+                clean_title = strip_lifecycle_prefixes(raw_title) or cid[:12]
+                digest_key = f"worker-digest:{cid}"
+                if not dry_run:
+                    if bool(getattr(cfg, "worker_snapshot_before_delete", True)) and not store.get_resource(digest_key):
+                        t_path = _resolve_transcript_path(cid)
+                        synth_agent = {
+                            "agent_id": cid,
+                            "alias": cid[:12],
+                            "project_name": "",
+                            "transcript_path": t_path,
+                            "current_task": clean_title,
+                            "metadata": {"reincarnate_origin": "ephemeral_worker"},
+                        }
+                        digest_key = _snapshot_worker_digest_to_board(store, synth_agent, clean_title=clean_title, kind="orphaned_sidebar_worker") or digest_key
+                    ok_del, err_del = _delete_or_archive_host_conv(cid, mode="delete", clean_title=clean_title)
+                    if not ok_del:
+                        out["delete_errors"].append({"agent_id": cid, "alias": cid[:12], "kind": "orphaned_sidebar_worker", "error": err_del})
+                        continue
+                out["orphaned_sidebar_workers_cleaned"].append(
+                    {"agent_id": cid, "title": clean_title, "digest_key": digest_key}
+                )
 
         # C. Auto-purge aged expired_clone / expired_worker rows from board.db (>60m after expiry, or immediately if purge_expired_rows)
         for agent in agents:
@@ -1420,13 +1550,18 @@ def run_lifecycle_sweep(
         "dry_run": bool(dry_run),
         "rotating_archival_enabled": bool(cfg.rotating_archival_enabled),
         "auto_restart_interrupted": bool(getattr(cfg, "auto_restart_interrupted", True)),
+        "auto_rotate_bloated_context": bool(getattr(cfg, "auto_rotate_bloated_context", True)),
         "deliveries_expired": 0,
         "phoenix_badges_cleared": [],
         "ephemeral_clones_cleaned": [],
         "ephemeral_workers_cleaned": [],
+        "orphaned_sidebar_workers_cleaned": [],
+        "stale_worker_tasks_closed": [],
+        "delete_errors": [],
         "board_rows_purged": [],
         "stale_active_reconciled": [],
         "stars_reconciled": [],
+        "context_rotated": [],
         "interrupted_recovered": [],
         "marked_for_archive": [],
         "archived": [],
@@ -1441,23 +1576,25 @@ def run_lifecycle_sweep(
         else:
             report["deliveries_expired"] = store.sweep_stale_channel_deliveries(idle_hours=cfg.delivery_expire_idle_hours)
 
-    # 2. Fast ephemeral cleanup (🔥 ephemeral clones, 🤖 workers, manual 🔥 badge expiry, expired DB rows, stale active statuses)
+    # 2. Fast ephemeral cleanup (🔥 ephemeral clones, 🤖 workers, orphaned sidebar workers, manual 🔥 badge expiry, expired DB rows, stale active statuses)
     eph = cleanup_ephemeral_threads(store, config_store, dry_run=dry_run)
     report["phoenix_badges_cleared"] = eph["phoenix_badges_cleared"]
     report["ephemeral_clones_cleaned"] = eph["ephemeral_clones_cleaned"]
     report["ephemeral_workers_cleaned"] = eph["ephemeral_workers_cleaned"]
+    report["orphaned_sidebar_workers_cleaned"] = eph["orphaned_sidebar_workers_cleaned"]
+    report["stale_worker_tasks_closed"] = eph["stale_worker_tasks_closed"]
+    report["delete_errors"] = eph["delete_errors"]
     report["board_rows_purged"] = eph["board_rows_purged"]
     report["stale_active_reconciled"] = eph["stale_active_reconciled"]
 
-    agents = [a for a in store.list_agents(include_offline=True, limit=1000) if not a.get("is_subagent")]
+    agents = store.list_all_agents(include_subagents=False, include_offline=True)
 
     # 2b. Self-heal missing ★ prefix on starred/protected Antigravity threads (runs even if archival is OFF)
     ag_by_id: dict[str, dict[str, Any]] = {}
     if is_conversation_service_available():
         reconciled_ids: set[str] = set()
         try:
-            ag_live = list_antigravity_conversations(page_size=100, include_archived=False, timeout=8.0)
-            for c in ag_live.get("conversations") or []:
+            for c in _list_all_ag_conversations(include_archived=False, max_pages=10, page_size=100, timeout=8.0):
                 cid = str(c.get("id") or "").strip()
                 if cid:
                     ag_by_id[cid] = c
@@ -1541,7 +1678,12 @@ def run_lifecycle_sweep(
             reconciled_ids.add(cid)
             report["stars_reconciled"].append({"agent_id": cid, "alias": cid[:12], "new_title": new_title, "source": "antigravity_starred"})
 
-    # 2c. Optional crash/restart recovery for interrupted Antigravity tasks (OFF by default)
+    # 2c. Compaction-driven successor rotation & graveyard retirement (ON by default; max 2 compactions)
+    if bool(getattr(cfg, "auto_rotate_bloated_context", True)):
+        rot = rotate_bloated_threads(store, config_store, dry_run=dry_run)
+        report["context_rotated"] = rot.get("rotated") or rot.get("candidates") or []
+
+    # 2d. Optional crash/restart recovery for interrupted Antigravity tasks (OFF by default)
     if bool(getattr(cfg, "auto_restart_interrupted", False)):
         rec = recover_interrupted_threads(store, config_store, dry_run=dry_run)
         report["interrupted_recovered"] = rec.get("recovered") or rec.get("candidates") or []
@@ -1557,7 +1699,7 @@ def run_lifecycle_sweep(
     for agent in agents:
         if not _supports_host_sidebar(agent):
             continue
-        if agent.get("status") == "archived" or agent.get("lifecycle_state") == "archived":
+        if agent.get("status") == "archived" or agent.get("lifecycle_state") in ("archived", "retired_to_graveyard"):
             continue
 
         aid = agent["agent_id"]
@@ -1729,7 +1871,7 @@ def detect_interrupted_threads(
             if owner:
                 in_prog_by_agent.setdefault(owner, []).append(t)
 
-    agents = [a for a in store.list_agents(include_offline=True, limit=1000) if not a.get("is_subagent")]
+    agents = store.list_all_agents(include_subagents=False, include_offline=True)
     findings: list[dict[str, Any]] = []
     bridge_up = is_conversation_service_available()
 
@@ -2208,6 +2350,706 @@ def run_ack_sla_watchdog(
         return _run_pass()
 
 
+_SECRET_LINE_TOKENS = (
+    "sk-",
+    "ghp_",
+    "rsh_",
+    "AIza",
+    "x-antigravity-csrf-token",
+    "SAPISID",
+    "__Secure-3PAPISID",
+    "BEGIN PRIVATE KEY",
+)
+
+
+def _scrub_secret_text(text: str) -> str:
+    if not text:
+        return ""
+    lines = []
+    for ln in text.splitlines():
+        if any(tok in ln for tok in _SECRET_LINE_TOKENS):
+            lines.append("[redacted line containing potential secret/token]")
+        else:
+            lines.append(ln)
+    return "\n".join(lines)
+
+
+def _resolve_transcript_path(agent_id: str, transcript_path: str = "") -> str:
+    """Resolve the best readable compact transcript.jsonl path for an Antigravity conversation."""
+    raw = (transcript_path or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.name == "transcript_full.jsonl":
+            compact_sibling = p.with_name("transcript.jsonl")
+            if compact_sibling.is_file():
+                return str(compact_sibling)
+        if p.is_file():
+            return str(p)
+    aid = (agent_id or "").strip()
+    if aid and "/" not in aid and "\\" not in aid and ".." not in aid:
+        brain_root = Path(
+            os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or (Path.home() / ".gemini" / "antigravity")
+        ).expanduser() / "brain" / aid / ".system_generated" / "logs"
+        for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+            cand = brain_root / fname
+            if cand.is_file():
+                return str(cand)
+    return raw
+
+
+def inspect_transcript_compactions(
+    transcript_path: str = "",
+    *,
+    agent_id: str = "",
+    max_checkpoint_chars: int = 6000,
+) -> dict[str, Any]:
+    """Fast streaming count of Antigravity CHECKPOINT compactions in a thread's transcript.jsonl.
+
+    Uses a lightweight substring pre-filter (`'"CHECKPOINT"' in line`) so even a 100 MB transcript
+    scans in ~100ms with constant memory. Extracts the latest compaction summary verbatim (scrubbed)
+    so a retiring thread's designated successor receives full distilled state.
+    """
+    resolved = _resolve_transcript_path(agent_id, transcript_path)
+    result: dict[str, Any] = {
+        "transcript_path": resolved,
+        "transcript_full_path": "",
+        "exists": False,
+        "file_size_bytes": 0,
+        "line_count": 0,
+        "compaction_count": 0,
+        "last_checkpoint_at": "",
+        "last_checkpoint_line": 0,
+        "last_checkpoint_content": "",
+    }
+    if not resolved:
+        return result
+    p = Path(resolved)
+    if not p.is_file():
+        return result
+
+    full_sib = p.with_name("transcript_full.jsonl")
+    result["exists"] = True
+    result["transcript_full_path"] = str(full_sib) if full_sib.is_file() else str(p)
+    try:
+        result["file_size_bytes"] = int(p.stat().st_size)
+    except OSError:
+        pass
+
+    compaction_count = 0
+    last_ck_at = ""
+    last_ck_line = 0
+    last_ck_content = ""
+    line_num = 0
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line_num, raw_line in enumerate(fh, start=1):
+                if '"CHECKPOINT"' not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if str(obj.get("type") or "").strip().upper() != "CHECKPOINT":
+                    continue
+                compaction_count += 1
+                last_ck_at = str(obj.get("created_at") or "")
+                last_ck_line = line_num
+                content = obj.get("content")
+                if isinstance(content, str) and content.strip():
+                    last_ck_content = content.strip()
+    except OSError:
+        return result
+
+    if last_ck_content:
+        last_ck_content = _scrub_secret_text(last_ck_content)
+        if len(last_ck_content) > max_checkpoint_chars:
+            last_ck_content = last_ck_content[: max_checkpoint_chars - 24].rstrip() + "\n\n*(checkpoint truncated)*"
+
+    result["line_count"] = line_num
+    result["compaction_count"] = compaction_count
+    result["last_checkpoint_at"] = last_ck_at
+    result["last_checkpoint_line"] = last_ck_line
+    result["last_checkpoint_content"] = last_ck_content
+    return result
+
+
+def _extract_post_checkpoint_turns(
+    transcript_path: str,
+    *,
+    after_line: int = 0,
+    max_turns: int = 24,
+    max_chars: int = 5500,
+) -> str:
+    """Extract the most recent user/planner turns after the last CHECKPOINT so post-compaction work is preserved."""
+    if not transcript_path:
+        return ""
+    p = Path(transcript_path)
+    if not p.is_file():
+        return ""
+    entries: list[str] = []
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, raw_line in enumerate(fh, start=1):
+                if idx <= after_line:
+                    continue
+                if '"USER_INPUT"' not in raw_line and '"PLANNER_RESPONSE"' not in raw_line and '"user"' not in raw_line and '"assistant"' not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                typ = str(obj.get("type") or obj.get("role") or "").strip().upper()
+                if typ not in ("USER_INPUT", "PLANNER_RESPONSE", "USER", "ASSISTANT"):
+                    continue
+                text = ""
+                for key in ("content", "text", "message", "summary"):
+                    val = obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        text = val.strip()
+                        break
+                if not text:
+                    continue
+                text = _scrub_secret_text(text)
+                clean = " ".join(text.split())
+                if len(clean) > 360:
+                    clean = clean[:357].rstrip() + "..."
+                entries.append(f"- **{typ}**: {clean}")
+    except OSError:
+        return ""
+
+    if not entries:
+        return ""
+    tail = entries[-max_turns:]
+    out = "\n".join(tail)
+    if len(out) > max_chars:
+        out = out[: max_chars - 24].rstrip() + "\n\n*(recent turns truncated)*"
+    return out
+
+
+def _build_and_save_successor_brief(
+    store: BoardStore,
+    agent: dict[str, Any],
+    *,
+    compaction_info: dict[str, Any],
+    clean_title: str,
+    knowledge_summary: str = "",
+    generation: int = 1,
+) -> tuple[str, str]:
+    """Persist a permanent FTS5-searchable successor handover brief in board.db and return (resource_key, content)."""
+    aid = agent["agent_id"]
+    resource_key = f"successor-brief:{aid}"
+    meta = agent.get("metadata") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    open_tasks = [
+        t
+        for t in store.list_tasks(limit=200)
+        if t.get("status") in ("open", "claimed", "in_progress", "blocked")
+        and (
+            t.get("assigned_to") in (aid, f"@{agent.get('alias', '')}")
+            or t.get("claimed_by") in (aid, f"@{agent.get('alias', '')}")
+        )
+    ]
+    board_msgs = store.list_messages_page(limit=200).get("messages") or []
+    related_msgs = [
+        m
+        for m in board_msgs
+        if m.get("sender_id") == aid or m.get("recipient_id") == aid
+    ][-10:]
+    recent_turns = _extract_post_checkpoint_turns(
+        str(compaction_info.get("transcript_path") or ""),
+        after_line=int(compaction_info.get("last_checkpoint_line") or 0),
+    )
+
+    lines = [
+        f"# Successor Knowledge Handover — {clean_title} (Gen {generation} → Gen {generation + 1})",
+        "",
+        f"- **Retired Predecessor**: `{aid}` (`@{agent.get('alias', '')}`)",
+        f"- **Compactions at Retirement**: `{int(compaction_info.get('compaction_count') or 0)}`",
+        f"- **Project**: {agent.get('project_name') or 'N/A'}",
+        f"- **Workspace**: {agent.get('workspace_path') or 'N/A'}",
+        f"- **Role / Bio**: {agent.get('role') or agent.get('bio') or agent.get('summary') or 'N/A'}",
+        f"- **Last Active Task**: {agent.get('current_task') or 'N/A'}",
+        f"- **Retired At**: {utc_now()}",
+    ]
+    if compaction_info.get("transcript_path"):
+        lines.append(f"- **Predecessor Compact Transcript**: `{compaction_info['transcript_path']}`")
+    if compaction_info.get("transcript_full_path") and compaction_info["transcript_full_path"] != compaction_info.get("transcript_path"):
+        lines.append(f"- **Predecessor Full Transcript**: `{compaction_info['transcript_full_path']}`")
+
+    if (knowledge_summary or "").strip():
+        lines.extend(["", "## Predecessor Self-Distilled Knowledge Summary", _scrub_secret_text(knowledge_summary.strip())])
+
+    if compaction_info.get("last_checkpoint_content"):
+        lines.extend(["", "## Latest Context Checkpoint State", str(compaction_info["last_checkpoint_content"])])
+
+    if recent_turns:
+        lines.extend(["", "## Recent Post-Checkpoint Turns", recent_turns])
+
+    if open_tasks:
+        lines.extend(["", "## Transferred Open / In-Progress Tasks"])
+        for t in open_tasks:
+            lines.append(f"- `{t['task_id']}` [{t['status']}]: **{t['title']}** — {str(t.get('description') or '')[:220]}")
+
+    if related_msgs:
+        lines.extend(["", "## Recent Board Correspondence"])
+        for m in related_msgs:
+            subj = f" — {m['subject']}" if m.get("subject") else ""
+            lines.append(f"- `{m['created_at']}` **@{m['sender_alias']}**{subj}: {str(m.get('body') or '')[:320]}")
+
+    content = "\n".join(lines)
+    try:
+        store.post_resource(
+            resource_key,
+            content,
+            namespace="successor_handovers",
+            title=f"Successor Brief: {clean_title} (Gen {generation})",
+            author_agent_id=aid,
+            project_name=str(agent.get("project_name") or ""),
+            tags=["successor-brief", "context-rotation", agent.get("project_name") or "general"],
+            metadata={
+                "predecessor_agent_id": aid,
+                "predecessor_alias": agent.get("alias", ""),
+                "clean_title": clean_title,
+                "generation": generation,
+                "compaction_count": int(compaction_info.get("compaction_count") or 0),
+                "transcript_path": str(compaction_info.get("transcript_path") or ""),
+                "transcript_full_path": str(compaction_info.get("transcript_full_path") or ""),
+            },
+        )
+    except Exception:
+        pass
+    return (resource_key, content)
+
+
+def retire_thread_to_successor(
+    store: BoardStore,
+    config_store: ConfigStore,
+    agent_id: str,
+    *,
+    knowledge_summary: str = "",
+    reason: str = "",
+    model: str = "",
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Designate a fresh permanent successor with full access to the predecessor's knowledge,
+    transfer channels/subscriptions/tasks/unread DMs/custom @alias, and retire the bloated
+    predecessor to the Antigravity graveyard (`💀` + archived, preserving its full transcript on disk).
+    """
+    cfg = config_store.load()
+    max_compactions = max(1, int(getattr(cfg, "context_rotate_max_compactions", 2)))
+    if _is_synthetic_agent_id(agent_id):
+        return {"status": "invalid_agent_id", "agent_id": agent_id, "reason": "Refusing to rotate synthetic agent_id."}
+
+    agent = store.get_agent(agent_id)
+    if not agent:
+        raise ValueError(f"Unknown agent/thread '{agent_id}'.")
+
+    aid = agent["agent_id"]
+    if not _supports_host_sidebar(agent):
+        return {
+            "status": "unsupported_host",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "reason": f"Context rotation succession is only supported for Antigravity threads (target is '{agent.get('client_type')}').",
+        }
+    if _is_ephemeral_agent(agent):
+        return {
+            "status": "blocked_ephemeral_target",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "reason": "Ephemeral workers/clones self-delete on idle rather than spawning permanent successors.",
+        }
+    lc_state = str(agent.get("lifecycle_state") or "").strip().lower()
+    if lc_state in ("retired_to_graveyard", "archived") or str(agent.get("status") or "").strip().lower() == "archived":
+        return {
+            "status": "already_retired",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "reason": "Thread is already retired/archived.",
+        }
+
+    meta = dict(agent.get("metadata") or {}) if isinstance(agent.get("metadata"), dict) else {}
+    if meta.get("retired_to_successor_id"):
+        return {
+            "status": "already_retired",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "successor_id": meta["retired_to_successor_id"],
+        }
+
+    comp_info = inspect_transcript_compactions(str(agent.get("transcript_path") or ""), agent_id=aid)
+    comp_count = int(comp_info.get("compaction_count") or 0)
+    if not force and comp_count < max_compactions:
+        return {
+            "status": "below_threshold",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "compaction_count": comp_count,
+            "max_compactions": max_compactions,
+            "reason": f"Thread has {comp_count} compaction(s), below rotation threshold ({max_compactions}). Pass force=True to rotate anyway.",
+        }
+
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "title": _resolve_effective_title(agent),
+            "compaction_count": comp_count,
+            "max_compactions": max_compactions,
+            "transcript_path": comp_info.get("transcript_path", ""),
+            "will_inherit_star": bool(agent.get("protected")) or detect_title_markers(_resolve_effective_title(agent))["has_star"],
+        }
+
+    if not is_conversation_service_available():
+        return {
+            "status": "bridge_unavailable",
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "reason": "Antigravity ConversationService bridge is unavailable; cannot create successor safely.",
+        }
+
+    root_id = _resolve_root_predecessor_id(store, agent)
+    slot_key = f"rotate:{aid}"
+    slot_owner = f"pid-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:8]}"
+
+    with _LIFECYCLE_LOCK:
+        if not store.try_claim_reincarnation_slot(slot_key, slot_owner, ttl_seconds=120):
+            return {
+                "status": "already_rotating_concurrent",
+                "agent_id": aid,
+                "alias": agent["alias"],
+            }
+        try:
+            # Re-fetch inside lock to ensure idempotency
+            fresh_agent = store.get_agent(aid) or agent
+            fresh_meta = dict(fresh_agent.get("metadata") or {}) if isinstance(fresh_agent.get("metadata"), dict) else {}
+            if fresh_meta.get("retired_to_successor_id") or fresh_agent.get("lifecycle_state") == "retired_to_graveyard":
+                return {
+                    "status": "already_retired",
+                    "agent_id": aid,
+                    "alias": fresh_agent["alias"],
+                    "successor_id": fresh_meta.get("retired_to_successor_id", ""),
+                }
+
+            ag_conv = _fetch_antigravity_conv_safe(aid)
+            if ag_conv is None:
+                return {
+                    "status": "predecessor_not_found_in_host",
+                    "agent_id": aid,
+                    "alias": fresh_agent["alias"],
+                    "reason": "Predecessor conversation could not be read from Antigravity; aborting rotation safely.",
+                }
+            if (ag_conv.get("annotations") or {}).get("archived"):
+                return {
+                    "status": "already_retired",
+                    "agent_id": aid,
+                    "alias": fresh_agent["alias"],
+                    "reason": "Predecessor is already archived in Antigravity.",
+                }
+
+            raw_title = _resolve_effective_title(fresh_agent, ag_conv)
+            clean_title = strip_lifecycle_prefixes(raw_title) or fresh_agent["alias"]
+            was_starred = (
+                bool(fresh_agent.get("protected"))
+                or bool((ag_conv.get("annotations") or {}).get("starred"))
+                or detect_title_markers(raw_title)["has_star"]
+            )
+            was_standby = (
+                str(fresh_agent.get("status") or "").strip().lower() == "standby"
+                or str(fresh_agent.get("reachability") or "").strip().lower() == "standby_listener"
+            )
+            old_gen = max(1, int(fresh_meta.get("generation") or 1))
+            new_gen = old_gen + 1
+
+            project_id = str(
+                (ag_conv.get("metadata") or {}).get("projectId")
+                or fresh_agent.get("antigravity_project_id")
+                or ""
+            ).strip()
+
+            brief_key, brief_content = _build_and_save_successor_brief(
+                store,
+                fresh_agent,
+                compaction_info=comp_info,
+                clean_title=clean_title,
+                knowledge_summary=knowledge_summary,
+                generation=old_gen,
+            )
+
+            phoenix_char = (cfg.reincarnate_prefix or "🔥").strip() or "🔥"
+            star_char = (cfg.star_prefix or "★").strip() or "★"
+            skull_char = (cfg.archive_mark_prefix or "💀").strip() or "💀"
+            succ_title = apply_lifecycle_prefix(clean_title, phoenix_char)
+            graveyard_title = apply_lifecycle_prefix(clean_title, skull_char)
+
+            # Cap embedded brief in prompt cleanly while pointing to full board.db resource + transcript paths
+            prompt_brief = brief_content if len(brief_content) <= 9500 else (brief_content[:9460].rstrip() + "\n\n*(full brief saved in board.db)*")
+            rot_reason = (reason or f"Reached {comp_count} compactions (max {max_compactions}); rotating to fresh context window.").strip()
+
+            prompt_lines = [
+                f"You are the **designated permanent successor (Generation {new_gen})** to `@{fresh_agent['alias']}` (`{clean_title}`, [Retired Predecessor](conversation://{aid})).",
+                f"**Rotation Reason:** {rot_reason}",
+                f"Your predecessor has been **retired to the graveyard** (`{graveyard_title}`, archived) so its bloated context will stop compacting and degrading. You now own its mission, channels, subscriptions, open tasks, and {'★ star protection' if was_starred else 'thread continuity'}.",
+                f"Your temporary `{phoenix_char}` baton-pass badge will automatically settle to `{apply_lifecycle_prefix(clean_title, star_char if was_starred else '')}` after {cfg.reincarnate_badge_hours:g} hours (or immediately on human interaction).",
+                "",
+                f"**Permanent Knowledge Handover Resource:** `manage_resources(action='get', resource_key='{brief_key}')`",
+                "",
+                "---",
+                prompt_brief,
+                "---",
+                "",
+                "**Successor Startup Instructions:**",
+                "1. Absorb the handover brief above (read the predecessor transcript paths only if you need a deep historical detail).",
+                "2. Verify any transferred open tasks, unread DMs (`check_inbox()`), and standing rules/cadences.",
+                (
+                    "3. Your predecessor was running a standing standby listener (`status=standby`). Resume the standing cadence and arm `get_standby_listener(...)` cleanly when ready so zero events are missed."
+                    if was_standby
+                    else "3. Continue the ongoing mission cleanly from this fresh context window."
+                ),
+                "4. Do NOT re-wake the retired predecessor — it is permanently archived in the graveyard.",
+            ]
+
+            eff_model = (model or str(fresh_agent.get("model_name") or "").strip() or cfg.reincarnate_model or "flash").strip()
+            tags = ["agent-board", "designated-successor", "context-rotation"]
+            try:
+                resp = create_antigravity_conversation(
+                    title=succ_title,
+                    prompt_text="\n".join(prompt_lines),
+                    project_id=project_id,
+                    model=eff_model,
+                    tags=tags,
+                )
+            except Exception as exc:
+                fallback_model = (cfg.reincarnate_model or "flash").strip()
+                if eff_model != fallback_model and "model" in str(exc).lower():
+                    eff_model = fallback_model
+                    resp = create_antigravity_conversation(
+                        title=succ_title,
+                        prompt_text="\n".join(prompt_lines),
+                        project_id=project_id,
+                        model=eff_model,
+                        tags=tags,
+                    )
+                else:
+                    raise
+
+            conv = resp.get("conversation") or resp
+            new_id = str(conv.get("id") or "").strip()
+            if not new_id:
+                raise RuntimeError(f"Antigravity CreateConversation did not return a conversation id: {resp}")
+
+            # Immediately protect successor in Antigravity if predecessor was starred!
+            if was_starred:
+                try:
+                    update_antigravity_conversation(new_id, starred=True)
+                except Exception:
+                    pass
+
+            now = utc_now()
+            store.register_agent(
+                new_id,
+                display_name=succ_title,
+                client_type="antigravity",
+                role=str(fresh_agent.get("role") or ""),
+                project_name=str(fresh_agent.get("project_name") or ""),
+                workspace_path=str(fresh_agent.get("workspace_path") or ""),
+                model_name=eff_model,
+                status="active",
+                reachability="hook_active",
+                bio=str(fresh_agent.get("bio") or ""),
+                summary=str(fresh_agent.get("summary") or clean_title)[:300],
+                current_task=str(fresh_agent.get("current_task") or clean_title)[:200],
+                metadata={
+                    "reincarnated_from": aid,
+                    "root_predecessor_id": root_id,
+                    "generation": new_gen,
+                    "reincarnate_origin": "context_rotation",
+                    "inherit_star": was_starred,
+                    "predecessor_compaction_count": comp_count,
+                    "knowledge_brief_key": brief_key,
+                    "predecessor_transcript_path": str(comp_info.get("transcript_path") or ""),
+                    "predecessor_transcript_full_path": str(comp_info.get("transcript_full_path") or ""),
+                    "reincarnate_reason": rot_reason,
+                },
+                auto_join_general=False,
+            )
+            store.update_agent_lifecycle(
+                new_id,
+                protected=was_starred,
+                lifecycle_state="reincarnated",
+                reincarnated_at=now,
+                predecessor_id=aid,
+                antigravity_project_id=project_id,
+                thread_title=succ_title,
+                awaiting_human_review=False,
+            )
+
+            # Transfer channels, subscriptions, open tasks, unread DMs & custom @alias!
+            transfers = store.transfer_agent_continuations(aid, new_id, generation=old_gen)
+
+            # Retire predecessor cleanly to the Antigravity graveyard (💀 + archived, unstarred, transcript preserved!)
+            predecessor_archived_in_host = False
+            host_retire_error = ""
+            try:
+                update_antigravity_conversation(aid, title=graveyard_title, starred=False, archived=True)
+                predecessor_archived_in_host = True
+            except Exception as exc:
+                host_retire_error = str(exc)
+
+            fresh_meta["retired_to_successor_id"] = new_id
+            fresh_meta["retired_at"] = now
+            fresh_meta["compaction_count_at_retirement"] = comp_count
+            fresh_meta["knowledge_brief_key"] = brief_key
+            fresh_meta["generation"] = old_gen
+            store.register_agent(aid, status="archived", metadata=fresh_meta, auto_join_general=False)
+            store.update_agent_lifecycle(
+                aid,
+                protected=False,
+                lifecycle_state="retired_to_graveyard",
+                marked_for_archive_at="",
+                archived_at=now,
+                reincarnated_at="",
+                thread_title=graveyard_title,
+                awaiting_human_review=False,
+                restore_status="archived",
+            )
+
+            return {
+                "status": "rotated_to_successor",
+                "predecessor_id": aid,
+                "predecessor_alias": fresh_agent["alias"],
+                "predecessor_graveyard_title": graveyard_title,
+                "predecessor_archived_in_host": predecessor_archived_in_host,
+                "host_retire_error": host_retire_error,
+                "successor_id": new_id,
+                "successor_title": succ_title,
+                "generation": new_gen,
+                "compaction_count": comp_count,
+                "max_compactions": max_compactions,
+                "inherit_star": was_starred,
+                "model": eff_model,
+                "knowledge_brief_key": brief_key,
+                "transfers": transfers,
+            }
+        finally:
+            store.release_reincarnation_slot(slot_key, slot_owner)
+
+
+def rotate_bloated_threads(
+    store: BoardStore,
+    config_store: ConfigStore,
+    *,
+    dry_run: bool = False,
+    max_compactions: int | None = None,
+    recency_hours: float | None = None,
+    model: str = "",
+    agent_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Detect and rotate actively used / standby Antigravity threads that reached `max_compactions`
+    onto fresh permanent successors and retire their bloated predecessors to the graveyard.
+
+    Never resurrects dormant historical threads older than `recency_hours` (unless explicitly named in `agent_ids`)
+    and never interrupts a mid-turn active execution (`runState != RUN_STATE_IDLE`).
+    """
+    cfg = config_store.load()
+    eff_max = max(1, int(max_compactions if max_compactions is not None else getattr(cfg, "context_rotate_max_compactions", 2)))
+    eff_recency_sec = max(1.0, float(recency_hours if recency_hours is not None else getattr(cfg, "context_rotate_recency_hours", 24.0))) * 3600.0
+    now_ts = time.time()
+    wanted = {store.resolve_agent_id(x) or x for x in (agent_ids or []) if x}
+
+    agents = store.list_all_agents(include_subagents=False, include_offline=True)
+    candidates: list[dict[str, Any]] = []
+    rotated: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    bridge_up = is_conversation_service_available()
+
+    for agent in agents:
+        aid = agent["agent_id"]
+        if wanted and aid not in wanted and agent.get("alias") not in wanted:
+            continue
+        if _is_synthetic_agent_id(aid) or not _supports_host_sidebar(agent) or _is_ephemeral_agent(agent):
+            continue
+        status = str(agent.get("status") or "").strip().lower()
+        lc_state = str(agent.get("lifecycle_state") or "").strip().lower()
+        if status in ("archived", "completed", "offline") or lc_state in ("archived", "retired_to_graveyard", "expired_clone", "expired_worker"):
+            continue
+        meta = agent.get("metadata") or {}
+        if isinstance(meta, dict) and meta.get("retired_to_successor_id"):
+            continue
+
+        last_ts = parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or ""))
+        if not wanted:
+            is_recent = bool(last_ts and (now_ts - last_ts) <= eff_recency_sec)
+            if not is_recent and status != "standby":
+                continue
+
+        comp = inspect_transcript_compactions(str(agent.get("transcript_path") or ""), agent_id=aid)
+        if int(comp.get("compaction_count") or 0) < eff_max:
+            continue
+
+        if bridge_up:
+            ag_conv = _fetch_antigravity_conv_safe(aid)
+            if ag_conv is None or (ag_conv.get("annotations") or {}).get("archived"):
+                skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": "not_found_or_archived"})
+                continue
+            run_state = str((ag_conv.get("state") or {}).get("runState") or "")
+            if run_state and run_state != "RUN_STATE_IDLE":
+                skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": f"currently_running:{run_state}"})
+                continue
+
+        cand = {
+            "agent_id": aid,
+            "alias": agent["alias"],
+            "title": _resolve_effective_title(agent),
+            "status": status,
+            "compaction_count": int(comp["compaction_count"]),
+            "max_compactions": eff_max,
+            "last_checkpoint_at": comp.get("last_checkpoint_at", ""),
+            "transcript_path": comp.get("transcript_path", ""),
+        }
+        candidates.append(cand)
+        if dry_run:
+            continue
+
+        try:
+            res = retire_thread_to_successor(
+                store,
+                config_store,
+                aid,
+                reason=f"Auto-rotated after {comp['compaction_count']} compactions (max {eff_max}).",
+                model=model,
+                force=True,
+                dry_run=False,
+            )
+            if res.get("status") == "rotated_to_successor":
+                rotated.append(res)
+            else:
+                skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": res.get("status"), "detail": res.get("reason", "")})
+        except Exception as exc:
+            skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": "error", "detail": str(exc)})
+
+    return {
+        "status": "dry_run" if dry_run else "rotated",
+        "dry_run": bool(dry_run),
+        "max_compactions": eff_max,
+        "recency_hours": round(eff_recency_sec / 3600.0, 2),
+        "candidate_count": len(candidates),
+        "rotated_count": len(rotated),
+        "candidates": candidates,
+        "rotated": rotated,
+        "skipped": skipped,
+    }
+
+
 def extract_compact_transcript_digest(
     transcript_path: str,
     *,
@@ -2356,7 +3198,12 @@ def _snapshot_worker_digest_to_board(
             },
         )
         meta["digest_resource_key"] = resource_key
-        store.register_agent(aid, metadata=meta, auto_join_general=False)
+        # Update metadata_json directly without bumping last_seen_at or re-inserting purged rows!
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE agents SET metadata_json = ? WHERE agent_id = ?",
+                (json.dumps(meta, ensure_ascii=False), aid),
+            )
         return resource_key
     except Exception:
         return ""
@@ -2653,7 +3500,11 @@ def get_lifecycle_status(store: BoardStore, config_store: ConfigStore) -> dict[s
             "reincarnate_model": cfg.reincarnate_model,
             "worker_prefix": getattr(cfg, "worker_prefix", "🤖"),
             "worker_idle_delete_minutes": float(getattr(cfg, "worker_idle_delete_minutes", 30.0)),
+            "worker_stale_task_hours": float(getattr(cfg, "worker_stale_task_hours", 24.0)),
             "worker_snapshot_before_delete": bool(getattr(cfg, "worker_snapshot_before_delete", True)),
+            "auto_rotate_bloated_context": bool(getattr(cfg, "auto_rotate_bloated_context", True)),
+            "context_rotate_max_compactions": int(getattr(cfg, "context_rotate_max_compactions", 2)),
+            "context_rotate_recency_hours": float(getattr(cfg, "context_rotate_recency_hours", 24.0)),
             "auto_wake_on_dm": cfg.auto_wake_on_dm,
             "auto_reincarnate_cleanup": cfg.auto_reincarnate_cleanup,
             "auto_restart_interrupted": bool(getattr(cfg, "auto_restart_interrupted", True)),

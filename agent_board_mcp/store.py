@@ -998,7 +998,7 @@ class BoardStore:
             clauses.append("status != 'offline' AND lifecycle_state NOT IN ('expired_clone', 'expired_worker')")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM agents {where} ORDER BY last_seen_at DESC LIMIT ?"
-        params.append(max(1, min(limit, 500)))
+        params.append(max(1, min(limit, 5000)))
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             agents = [self._row_to_agent(r) for r in rows]
@@ -3708,6 +3708,170 @@ class BoardStore:
                     return self._row_to_agent(row2)
             return None
 
+    def list_all_agents(
+        self,
+        *,
+        include_subagents: bool = False,
+        include_offline: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Return every matching agent row without the 500-row API cap (for lifecycle sweeps)."""
+        clauses: list[str] = []
+        if not include_subagents:
+            clauses.append("is_subagent = 0")
+        if not include_offline:
+            clauses.append("status != 'offline' AND lifecycle_state NOT IN ('expired_clone', 'expired_worker')")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM agents {where} ORDER BY last_seen_at DESC"
+        with self._connect() as conn:
+            rows = conn.execute(sql).fetchall()
+            return [self._row_to_agent(r) for r in rows]
+
+    def transfer_agent_continuations(
+        self,
+        old_agent_id: str,
+        new_agent_id: str,
+        *,
+        generation: int = 1,
+    ) -> dict[str, Any]:
+        """Transfer channels, subscriptions, open tasks, unread DMs, and custom @alias from a retiring predecessor to its successor."""
+        old_id = self.resolve_agent_id(old_agent_id) or old_agent_id
+        new_id = self.resolve_agent_id(new_agent_id) or new_agent_id
+        now = utc_now()
+        out: dict[str, Any] = {
+            "channels_transferred": 0,
+            "subscriptions_transferred": 0,
+            "tasks_transferred": 0,
+            "unread_dms_transferred": 0,
+            "alias_transferred": "",
+        }
+        if not old_id or not new_id or old_id == new_id:
+            return out
+
+        with self._connect() as conn:
+            old_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (old_id,)).fetchone()
+            new_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (new_id,)).fetchone()
+            if not old_row or not new_row:
+                return out
+
+            # 1. Channels: copy to successor & remove predecessor so retired corpse receives no fan-out
+            ch_rows = conn.execute("SELECT channel_name FROM channel_members WHERE agent_id = ?", (old_id,)).fetchall()
+            for r in ch_rows:
+                ch = r["channel_name"]
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO channel_members (channel_name, agent_id, joined_at) VALUES (?, ?, ?)",
+                    (ch, new_id, now),
+                )
+                if cur.rowcount > 0:
+                    out["channels_transferred"] += 1
+            conn.execute("DELETE FROM channel_members WHERE agent_id = ?", (old_id,))
+
+            # 2. Subscriptions: clone enabled subs onto successor & disable predecessor's subs
+            sub_rows = conn.execute(
+                "SELECT * FROM subscriptions WHERE agent_id = ? AND enabled = 1",
+                (old_id,),
+            ).fetchall()
+            for r in sub_rows:
+                exists = conn.execute(
+                    """
+                    SELECT 1 FROM subscriptions
+                    WHERE agent_id = ? AND topic_pattern = ? AND channel_name = ? AND enabled = 1
+                    """,
+                    (new_id, r["topic_pattern"], r["channel_name"]),
+                ).fetchone()
+                if not exists:
+                    sub_id = f"sub-{uuid.uuid4().hex[:10]}"
+                    conn.execute(
+                        """
+                        INSERT INTO subscriptions
+                        (sub_id, agent_id, topic_pattern, channel_name, sender_filter, client_filter, project_filter, min_priority, delivery_mode, enabled, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (
+                            sub_id,
+                            new_id,
+                            r["topic_pattern"],
+                            r["channel_name"],
+                            r["sender_filter"],
+                            r["client_filter"],
+                            r["project_filter"],
+                            r["min_priority"],
+                            r["delivery_mode"],
+                            now,
+                        ),
+                    )
+                    out["subscriptions_transferred"] += 1
+            conn.execute("UPDATE subscriptions SET enabled = 0 WHERE agent_id = ?", (old_id,))
+
+            # 3. Open/in-progress/blocked tasks: transfer ownership to successor
+            old_alias = str(old_row["alias"] or "")
+            task_rows = conn.execute(
+                """
+                SELECT task_id, assigned_to, claimed_by FROM tasks
+                WHERE status IN ('open', 'claimed', 'in_progress', 'blocked')
+                  AND (assigned_to IN (?, ?) OR claimed_by IN (?, ?))
+                """,
+                (old_id, f"@{old_alias}", old_id, f"@{old_alias}"),
+            ).fetchall()
+            for tr in task_rows:
+                new_assigned = new_id if tr["assigned_to"] in (old_id, f"@{old_alias}") else tr["assigned_to"]
+                new_claimed = new_id if tr["claimed_by"] in (old_id, f"@{old_alias}") else tr["claimed_by"]
+                conn.execute(
+                    "UPDATE tasks SET assigned_to = ?, claimed_by = ?, updated_at = ? WHERE task_id = ?",
+                    (new_assigned, new_claimed, now, tr["task_id"]),
+                )
+                out["tasks_transferred"] += 1
+
+            # 4. Unread pending/delivered DMs & direct mentions: forward to successor and ack on predecessor
+            dm_rows = conn.execute(
+                """
+                SELECT message_id, match_reason, delivery_mode FROM message_deliveries
+                WHERE recipient_id = ?
+                  AND state IN ('pending', 'delivered')
+                  AND (match_reason = 'dm' OR (match_reason LIKE 'mention:@%' AND match_reason != 'mention:@all'))
+                """,
+                (old_id,),
+            ).fetchall()
+            for dr in dm_rows:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO message_deliveries
+                    (message_id, recipient_id, match_reason, delivery_mode, state, created_at)
+                    VALUES (?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (dr["message_id"], new_id, dr["match_reason"], dr["delivery_mode"], now),
+                )
+                if cur.rowcount > 0:
+                    out["unread_dms_transferred"] += 1
+            conn.execute(
+                """
+                UPDATE message_deliveries
+                SET state = 'acked', acked_at = ?
+                WHERE recipient_id = ? AND state IN ('pending', 'delivered')
+                """,
+                (now, old_id),
+            )
+
+            # 5. Custom @alias transfer: if predecessor had a memorable custom alias (not auto-generated),
+            #    park the retired alias and hand the canonical @alias to the successor so DMs route cleanly!
+            is_auto_alias = any(
+                old_alias.startswith(pfx)
+                for pfx in ("antigravity-", "codex-", "claude-", "claude_code-", "hermes-", "subagent-", "agent-")
+            )
+            if old_alias and not is_auto_alias:
+                retired_alias = normalize_alias(f"{old_alias}-retired-g{max(1, int(generation))}-{old_id[:6]}")
+                if retired_alias and retired_alias != old_alias:
+                    conflict = conn.execute(
+                        "SELECT 1 FROM agents WHERE alias = ? AND agent_id != ?",
+                        (retired_alias, old_id),
+                    ).fetchone()
+                    if conflict:
+                        retired_alias = normalize_alias(f"{old_alias}-ret-{uuid.uuid4().hex[:6]}")
+                    conn.execute("UPDATE agents SET alias = ? WHERE agent_id = ?", (retired_alias, old_id))
+                    conn.execute("UPDATE agents SET alias = ? WHERE agent_id = ?", (old_alias, new_id))
+                    out["alias_transferred"] = old_alias
+
+        return out
+
     def list_lifecycle_summary(self) -> dict[str, int]:
         with self._connect() as conn:
             row = conn.execute(
@@ -3719,7 +3883,8 @@ class BoardStore:
                     COALESCE(SUM(CASE WHEN protected = 1 OR lifecycle_state = 'starred' THEN 1 ELSE 0 END), 0) AS starred,
                     COALESCE(SUM(CASE WHEN lifecycle_state = 'marked_archive' THEN 1 ELSE 0 END), 0) AS marked_archive,
                     COALESCE(SUM(CASE WHEN reincarnated_at != '' THEN 1 ELSE 0 END), 0) AS reincarnated_active_badge,
-                    COALESCE(SUM(CASE WHEN status = 'archived' OR lifecycle_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived,
+                    COALESCE(SUM(CASE WHEN status = 'archived' OR lifecycle_state IN ('archived', 'retired_to_graveyard') THEN 1 ELSE 0 END), 0) AS archived,
+                    COALESCE(SUM(CASE WHEN lifecycle_state = 'retired_to_graveyard' THEN 1 ELSE 0 END), 0) AS retired_to_graveyard,
                     COALESCE(SUM(CASE WHEN awaiting_human_review = 1 THEN 1 ELSE 0 END), 0) AS awaiting_human_review
                 FROM agents
                 WHERE is_subagent = 0
@@ -3733,6 +3898,7 @@ class BoardStore:
                 "marked_archive": int(row["marked_archive"] or 0),
                 "reincarnated_active_badge": int(row["reincarnated_active_badge"] or 0),
                 "archived": int(row["archived"] or 0),
+                "retired_to_graveyard": int(row["retired_to_graveyard"] or 0),
                 "awaiting_human_review": int(row["awaiting_human_review"] or 0),
             }
 

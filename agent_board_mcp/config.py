@@ -108,7 +108,12 @@ class BoardSettings:
     reincarnate_model: str = "flash"
     worker_prefix: str = "🤖"
     worker_idle_delete_minutes: float = 30.0
+    worker_stale_task_hours: float = 24.0
     worker_snapshot_before_delete: bool = True
+    # Context-bloat / compaction-driven succession & graveyard retirement
+    auto_rotate_bloated_context: bool = True
+    context_rotate_max_compactions: int = 2
+    context_rotate_recency_hours: float = 24.0
     auto_wake_on_dm: str = "all_dm"  # 'off', 'urgent_only', 'all_dm' (direct scope='dm' only, never #channels)
     auto_reincarnate_cleanup: str = "delete"  # 'delete' or 'archive' for ephemeral 🔥 clones once idle
     auto_restart_interrupted: bool = True  # ON by default; crash/restart recovery for Antigravity tasks (toggleable via MCP/UI)

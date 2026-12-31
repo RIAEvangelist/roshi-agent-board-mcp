@@ -14,7 +14,7 @@ import urllib.request
 
 from .antigravity_bridge import save_ls_bridge_snapshot_ex
 from .config import ConfigStore
-from .lifecycle import auto_rescue_if_marked, promote_on_human_interaction
+from .lifecycle import auto_rescue_if_marked, inspect_transcript_compactions, promote_on_human_interaction
 from .profiles import extract_transcript_profile, is_low_signal_prompt, sanitize_activity_text
 from .store import BoardStore
 
@@ -256,6 +256,42 @@ def handle_hook_payload(
                 if not is_low_signal_prompt(last_user_input):
                     db.record_agent_activity(conv_id, last_user_input, set_current_task=True)
 
+        compaction_notice = ""
+        if (
+            not is_claude
+            and bool(getattr(cfg, "auto_rotate_bloated_context", True))
+            and existing
+            and not existing.get("is_subagent")
+            and str(existing.get("lifecycle_state") or "") not in ("ephemeral_worker", "retired_to_graveyard", "archived")
+        ):
+            t_path = transcript_path or str(existing.get("transcript_path") or "")
+            if t_path:
+                try:
+                    t_file = Path(t_path)
+                    if t_file.name == "transcript_full.jsonl" and t_file.with_name("transcript.jsonl").is_file():
+                        t_file = t_file.with_name("transcript.jsonl")
+                    if t_file.is_file() and t_file.stat().st_size >= 65536:
+                        cinfo = inspect_transcript_compactions(str(t_file), agent_id=conv_id, max_checkpoint_chars=256)
+                        ccount = int(cinfo.get("compaction_count") or 0)
+                        max_c = max(1, int(getattr(cfg, "context_rotate_max_compactions", 2)))
+                        ex_meta = dict(existing.get("metadata") or {}) if isinstance(existing.get("metadata"), dict) else {}
+                        prev_warned = int(ex_meta.get("last_compaction_advisory_count") or 0)
+                        if ccount >= max_c and ccount > prev_warned:
+                            ex_meta["last_compaction_advisory_count"] = ccount
+                            db.register_agent(conv_id, metadata=ex_meta, auto_join_general=False)
+                            compaction_notice = (
+                                f"[AGENT BOARD — CONTEXT SUCCESSION RECOMMENDED] This thread has reached {ccount} context "
+                                f"compactions (policy max: {max_c}). To prevent context degradation, finish your immediate step, "
+                                f"distill your active state/decisions/standing cadence into a concise summary, and designate a "
+                                f"fresh permanent successor via `manage_thread_lifecycle(action='retire_to_successor', "
+                                f"agent_id='{conv_id}', knowledge_summary='...')` (or `python run_cli.py retire-to-successor "
+                                f"--agent {conv_id} --summary \"...\"`). Your successor will inherit your knowledge brief, "
+                                f"transcript access, ★ star protection, channels, subscriptions, and open tasks while this "
+                                f"thread retires cleanly to the graveyard (`💀` + archived)."
+                            )
+                except Exception:
+                    pass
+
         pending = db.get_inbox(
             conv_id,
             unread_only=True,
@@ -265,15 +301,20 @@ def handle_hook_payload(
             limit=cfg.hook_inject_limit,
             mark_state="delivered",
         )
-        if not pending:
+        blocks: list[str] = []
+        if compaction_notice:
+            blocks.append(compaction_notice)
+        if pending:
+            blocks.append(
+                _format_messages_block(
+                    pending,
+                    f"[AGENT BOARD — {len(pending)} NEW UNREAD MESSAGE(S)]",
+                )
+            )
+        if not blocks:
             return {}
 
-        return _inject(
-            _format_messages_block(
-                pending,
-                f"[AGENT BOARD — {len(pending)} NEW UNREAD MESSAGE(S)]",
-            )
-        )
+        return _inject("\n\n".join(blocks))
 
     # 3. Stop — catch late-arriving messages & update idle/standby presence
     if event == "Stop":

@@ -66,6 +66,8 @@ from .lifecycle import (
     mark_thread_for_archive,
     recover_interrupted_threads,
     reincarnate_thread,
+    retire_thread_to_successor,
+    rotate_bloated_threads,
     run_ack_sla_watchdog,
     run_lifecycle_sweep,
     search_board_fuzzy,
@@ -4790,11 +4792,15 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         ("rotating_archival_enabled", bool),
                         ("auto_restart_interrupted", bool),
                         ("worker_snapshot_before_delete", bool),
+                        ("auto_rotate_bloated_context", bool),
                         ("archive_mark_after_days", float),
                         ("archive_grace_days", float),
                         ("reincarnate_badge_hours", float),
                         ("ephemeral_clone_idle_minutes", float),
                         ("worker_idle_delete_minutes", float),
+                        ("worker_stale_task_hours", float),
+                        ("context_rotate_max_compactions", int),
+                        ("context_rotate_recency_hours", float),
                         ("interrupted_silent_minutes", float),
                         ("interrupted_recency_hours", float),
                         ("ack_sla_seconds", float),
@@ -4888,6 +4894,35 @@ def _make_handler(store: BoardStore, config_store: ConfigStore, bind_host: str =
                         dry_run=bool(body.get("dry_run", False)),
                         force_all_idle=bool(body.get("force", False)),
                         purge_expired_rows=bool(body.get("purge_expired_rows", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/retire-to-successor":
+                    aid = str(body.get("agent_id") or "")
+                    res = retire_thread_to_successor(
+                        store,
+                        config_store,
+                        aid,
+                        knowledge_summary=str(body.get("knowledge_summary") or body.get("context_summary") or ""),
+                        reason=str(body.get("reason") or ""),
+                        model=str(body.get("model") or ""),
+                        force=bool(body.get("force", False)),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res)
+                    return
+
+                if path == "/api/lifecycle/rotate-bloated":
+                    aids = body.get("agent_ids")
+                    res = rotate_bloated_threads(
+                        store,
+                        config_store,
+                        dry_run=bool(body.get("dry_run", True)),
+                        max_compactions=int(body["max_compactions"]) if body.get("max_compactions") is not None else None,
+                        recency_hours=float(body["recency_hours"]) if body.get("recency_hours") is not None else None,
+                        model=str(body.get("model") or ""),
+                        agent_ids=list(aids) if isinstance(aids, list) else None,
                     )
                     self._send_json(res)
                     return

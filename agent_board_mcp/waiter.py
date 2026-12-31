@@ -25,6 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .antigravity_bridge import save_ls_bridge_snapshot_ex
 from .config import DEFAULT_PORT, ConfigStore, get_db_path
 from .roshi_ecosystem import build_local_urllib_opener
 from .store import PRIORITIES, BoardStore, normalize_channel, normalize_priority
@@ -195,6 +196,11 @@ def wait_for_events(
     config_store: ConfigStore | None = None,
 ) -> dict[str, Any]:
     """Block until a matching DM/mention/channel/topic message arrives for agent_id."""
+    if store is None and config_store is None:
+        try:
+            save_ls_bridge_snapshot_ex()
+        except Exception:
+            pass
     db = store or BoardStore()
     cfg = (config_store or ConfigStore()).load()
     resolved = db.resolve_agent_id(agent_id) or agent_id

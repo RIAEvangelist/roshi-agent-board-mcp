@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -22,6 +23,8 @@ from .antigravity_bridge import (
     build_handoff_prompt,
     create_antigravity_conversation,
     detect_antigravity_schema_cache_status,
+    get_bridge_status,
+    save_ls_bridge_snapshot_ex,
 )
 from .avatars import (
     build_avatar_prompt,
@@ -44,7 +47,13 @@ from .desktop_app import install_local_desktop_app, open_dashboard_window
 from .git_sync import add_git_board, sync_git_board
 from .hooks import handle_hook_payload
 from .hosting import get_hosting_info, load_hosting_config, set_hosting_mode
-from .lifecycle import incarnate_worker
+from .lifecycle import (
+    cleanup_ephemeral_threads,
+    incarnate_worker,
+    retire_thread_to_successor,
+    rotate_bloated_threads,
+    run_lifecycle_sweep,
+)
 from .store import BoardStore
 from .waiter import wait_for_events
 
@@ -173,6 +182,40 @@ def main(argv: list[str] | None = None) -> int:
     p_inc.add_argument("--files", action="append", default=[], help="Relevant file path(s) (repeatable or comma-separated)")
     p_inc.add_argument("--json", action="store_true", help="Emit structured JSON output (default)")
 
+    sub.add_parser("sync-bridge", help="Refresh local ls_bridge.json snapshot from Antigravity env vars")
+
+    p_ret = sub.add_parser(
+        "retire-to-successor",
+        help="Designate a permanent successor with full knowledge brief and retire a bloated thread to the graveyard",
+    )
+    p_ret.add_argument("--agent", required=True, help="Predecessor agent_id or @alias")
+    p_ret.add_argument("--summary", default="", help="Optional self-distilled knowledge summary for the successor")
+    p_ret.add_argument("--reason", default="", help="Reason for rotation")
+    p_ret.add_argument("--model", default="", help="Optional model override for the successor")
+    p_ret.add_argument("--force", action="store_true", help="Rotate even if below compaction threshold")
+    p_ret.add_argument("--dry-run", action="store_true", help="Preview rotation without creating successor or retiring")
+
+    p_rot = sub.add_parser(
+        "rotate-bloated",
+        help="Detect and rotate active/standby threads at or above the compaction cap onto fresh successors",
+    )
+    p_rot.add_argument("--max-compactions", type=int, default=None, help="Override max CHECKPOINT compactions (default 2)")
+    p_rot.add_argument("--recency-hours", type=float, default=None, help="Recency window in hours (default 24)")
+    p_rot.add_argument("--agent", action="append", default=[], help="Optional specific agent_id(s) to evaluate")
+    p_rot.add_argument("--model", default="", help="Optional model override")
+    p_rot.add_argument("--dry-run", action="store_true", help="Preview bloated threads without rotating")
+
+    p_cle = sub.add_parser(
+        "cleanup-ephemeral",
+        help="Clean up idle 🤖 temporary workers (including orphaned sidebar workers) and ephemeral 🔥 clones",
+    )
+    p_cle.add_argument("--force", action="store_true", help="Clean all idle workers/clones regardless of idle grace timer")
+    p_cle.add_argument("--purge-expired", action="store_true", help="Also immediately purge expired rows from board.db")
+    p_cle.add_argument("--dry-run", action="store_true", help="Preview cleanup without deleting")
+
+    p_swp = sub.add_parser("lifecycle-sweep", help="Run a full lifecycle sweep (ephemeral cleanup, compaction rotation, archival)")
+    p_swp.add_argument("--dry-run", action="store_true", help="Preview sweep without mutating")
+
     p_search = sub.add_parser("search", help="Full-text search across the board")
     p_search.add_argument("query", nargs="+")
 
@@ -259,6 +302,11 @@ def main(argv: list[str] | None = None) -> int:
     p_av_clr.add_argument("--agent", required=True)
 
     args = parser.parse_args(argv)
+    if "PYTEST_CURRENT_TEST" not in os.environ and args.cmd != "hook":
+        try:
+            save_ls_bridge_snapshot_ex()
+        except Exception:
+            pass
     store = BoardStore()
     cs = ConfigStore()
 
@@ -421,6 +469,54 @@ def main(argv: list[str] | None = None) -> int:
             )
         _print_json(res)
         return 0 if res.get("status") == "incarnated" else 1
+
+    if args.cmd == "sync-bridge":
+        saved = save_ls_bridge_snapshot_ex()
+        _print_json({"snapshot": saved, "bridge": get_bridge_status(probe_timeout=0.8, verify_rpc=False)})
+        return 0
+
+    if args.cmd == "retire-to-successor":
+        res = retire_thread_to_successor(
+            store,
+            cs,
+            args.agent,
+            knowledge_summary=args.summary,
+            reason=args.reason,
+            model=args.model,
+            force=bool(args.force),
+            dry_run=bool(args.dry_run),
+        )
+        _print_json(res)
+        return 0 if res.get("status") in ("rotated_to_successor", "dry_run") else 1
+
+    if args.cmd == "rotate-bloated":
+        res = rotate_bloated_threads(
+            store,
+            cs,
+            dry_run=bool(args.dry_run),
+            max_compactions=args.max_compactions,
+            recency_hours=args.recency_hours,
+            model=args.model,
+            agent_ids=args.agent or None,
+        )
+        _print_json(res)
+        return 0
+
+    if args.cmd == "cleanup-ephemeral":
+        res = cleanup_ephemeral_threads(
+            store,
+            cs,
+            dry_run=bool(args.dry_run),
+            force_all_idle=bool(args.force),
+            purge_expired_rows=bool(args.purge_expired or args.force),
+        )
+        _print_json(res)
+        return 0
+
+    if args.cmd == "lifecycle-sweep":
+        res = run_lifecycle_sweep(store, cs, dry_run=bool(args.dry_run), include_delivery_sweep=True)
+        _print_json(res)
+        return 0
 
     if args.cmd == "search":
         _print_json(store.search(" ".join(args.query)))

@@ -65,6 +65,8 @@ from .lifecycle import (
     mark_thread_for_archive,
     recover_interrupted_threads,
     reincarnate_thread,
+    retire_thread_to_successor,
+    rotate_bloated_threads,
     run_ack_sla_watchdog,
     run_lifecycle_sweep,
     search_board_fuzzy,
@@ -1624,7 +1626,11 @@ def manage_thread_lifecycle(
     reincarnate_model: str = "",
     worker_prefix: str = "",
     worker_idle_delete_minutes: float | None = None,
+    worker_stale_task_hours: float | None = None,
     worker_snapshot_before_delete: bool | None = None,
+    auto_rotate_bloated_context: bool | None = None,
+    context_rotate_max_compactions: int | None = None,
+    context_rotate_recency_hours: float | None = None,
     auto_wake_on_dm: str = "",
     auto_reincarnate_cleanup: str = "",
     auto_restart_interrupted: bool | None = None,
@@ -1637,6 +1643,7 @@ def manage_thread_lifecycle(
     title: str = "",
     goal: str = "",
     context_summary: str = "",
+    knowledge_summary: str = "",
     files: list[str] | None = None,
     project_name: str = "",
     project_id: str = "",
@@ -1678,8 +1685,16 @@ def manage_thread_lifecycle(
             updates["worker_prefix"] = worker_prefix.strip()
         if worker_idle_delete_minutes is not None:
             updates["worker_idle_delete_minutes"] = max(1.0, float(worker_idle_delete_minutes))
+        if worker_stale_task_hours is not None:
+            updates["worker_stale_task_hours"] = max(1.0, float(worker_stale_task_hours))
         if worker_snapshot_before_delete is not None:
             updates["worker_snapshot_before_delete"] = bool(worker_snapshot_before_delete)
+        if auto_rotate_bloated_context is not None:
+            updates["auto_rotate_bloated_context"] = bool(auto_rotate_bloated_context)
+        if context_rotate_max_compactions is not None:
+            updates["context_rotate_max_compactions"] = max(1, int(context_rotate_max_compactions))
+        if context_rotate_recency_hours is not None:
+            updates["context_rotate_recency_hours"] = max(1.0, float(context_rotate_recency_hours))
         if auto_wake_on_dm.strip().lower() in ("off", "urgent_only", "all_dm"):
             updates["auto_wake_on_dm"] = auto_wake_on_dm.strip().lower()
         if auto_reincarnate_cleanup.strip().lower() in ("delete", "archive"):
@@ -1796,6 +1811,28 @@ def manage_thread_lifecycle(
             silent_minutes=interrupted_silent_minutes,
             recency_hours=interrupted_recency_hours,
             model=model,
+        )
+    if act in ("retire_to_successor", "rotate_successor", "handover_successor"):
+        return retire_thread_to_successor(
+            store,
+            config_store,
+            _default_agent_id(agent_id),
+            knowledge_summary=knowledge_summary or context_summary,
+            reason=reason,
+            model=model,
+            force=bool(force),
+            dry_run=bool(dry_run),
+        )
+    if act in ("rotate_bloated", "detect_bloated"):
+        aids = [agent_id] if agent_id.strip() else None
+        return rotate_bloated_threads(
+            store,
+            config_store,
+            dry_run=True if act == "detect_bloated" else bool(dry_run),
+            max_compactions=context_rotate_max_compactions,
+            recency_hours=context_rotate_recency_hours,
+            model=model,
+            agent_ids=aids,
         )
     if act == "cleanup_ephemeral":
         return cleanup_ephemeral_threads(
