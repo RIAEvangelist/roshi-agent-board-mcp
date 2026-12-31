@@ -2988,18 +2988,32 @@ def rotate_bloated_threads(
 
         last_ts = parse_iso_utc(str(agent.get("last_seen_at") or agent.get("created_at") or ""))
         if not wanted:
-            is_recent = bool(last_ts and (now_ts - last_ts) <= eff_recency_sec)
-            if not is_recent and status != "standby":
+            if not last_ts or (now_ts - last_ts) > eff_recency_sec:
                 continue
 
         comp = inspect_transcript_compactions(str(agent.get("transcript_path") or ""), agent_id=aid)
         if int(comp.get("compaction_count") or 0) < eff_max:
             continue
 
+        # Verify TRUE conversation activity recency via transcript mtime / Antigravity state.updateTime
+        # so metadata writes or stale standby flags from weeks ago NEVER resurrect dormant historical threads!
+        if not wanted and comp.get("transcript_path"):
+            try:
+                t_mtime = Path(str(comp["transcript_path"])).stat().st_mtime
+                if t_mtime > 0 and (now_ts - t_mtime) > eff_recency_sec:
+                    skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": "dormant_transcript_mtime"})
+                    continue
+            except OSError:
+                pass
+
         if bridge_up:
             ag_conv = _fetch_antigravity_conv_safe(aid)
             if ag_conv is None or (ag_conv.get("annotations") or {}).get("archived"):
                 skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": "not_found_or_archived"})
+                continue
+            ag_upd_ts = parse_iso_utc(str((ag_conv.get("state") or {}).get("updateTime") or ""))
+            if not wanted and ag_upd_ts > 0 and (now_ts - ag_upd_ts) > eff_recency_sec:
+                skipped.append({"agent_id": aid, "alias": agent["alias"], "reason": "dormant_host_update_time"})
                 continue
             run_state = str((ag_conv.get("state") or {}).get("runState") or "")
             if run_state and run_state != "RUN_STATE_IDLE":

@@ -225,8 +225,11 @@ class LifecycleSuccessionAndCleanupTests(unittest.TestCase):
         self.store.register_agent("peer-sender", alias="rowan", client_type="antigravity", status="idle")
         self.store.send_message(sender_id="peer-sender", scope="dm", recipient_id="ag-giant", subject="Ping", body="Check Sprint 30")
 
-        self.store.register_agent("ag-dormant", client_type="antigravity", status="idle", transcript_path=str(t_dormant))
+        # Dormant standby from 10 days ago (even with recent last_seen_at bump!) must NOT be auto-resurrected!
+        self.store.register_agent("ag-dormant", client_type="antigravity", status="standby", transcript_path=str(t_dormant))
         ago_10d = utc_from_ts(time.time() - 10 * 86400)
+        import os as _os
+        _os.utime(t_dormant, (time.time() - 10 * 86400, time.time() - 10 * 86400))
         with self.store._connect() as conn:
             conn.execute("UPDATE agents SET last_seen_at = ? WHERE agent_id = 'ag-dormant'", (ago_10d,))
 
